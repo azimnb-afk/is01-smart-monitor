@@ -1,0 +1,30 @@
+# Secrets & local environment
+.env
+.env.*
+!.env.example
+
+# SDK / tools / weights / backups (not redistributed)
+.android-sdk/
+.tools/
+models/
+apk-backups/
+
+# Build artifacts & compiled binaries
+build/
+android-app/build/
+android-app/debug.keystore
+*.apk
+*.o
+*.dex
+/IS01TV
+/is01_screen_capture
+/dtvstream
+/micstream
+/fbstream
+
+# Logs, PID files, caches
+*.log
+.is01tv_managed.pid
+__pycache__/
+*.pyc
+.DS_Store
