@@ -3,6 +3,7 @@
 2010 年発売の **SHARP IS01（Android 1.6 / API Level 4 / 非 root）** と **Mac（Apple Silicon 推奨）** を組み合わせ、1 台の卓上スマートモニターとして活用するためのソースコード一式です。
 
 - **前編記事（note）**: [古いIS01（Android 1.6）をrootなしでMac mini＆スマホ＆Echo Show 8のワンセグチューナーにした話](https://note.com/azimnb/n/n0ae38937f328)
+- **後編記事（note）**: [【後編】16年前のIS01を卓上スマートモニターにした話｜echo-muse・ワンセグ・アクティビティモニタ・拡張モニター全部乗せ！](https://note.com/azimnb/n/nc8fdcd424c43)
 - **音声常駐の着想元**: [nuitsjp/echo-muse](https://github.com/nuitsjp/echo-muse)（Android 1.6 には本体そのままを導入できないため、Mac 母艦と連携する構成にしています）
 
 > **注意**: 個人環境固有の情報（ADB シリアル、LAN IP、自宅座標、アバター画像、API キー、署名鍵、モデル重み、他社 APK 等）は含めていません。ご自身の環境に合わせて設定してください。
@@ -16,7 +17,7 @@
 | **`[1] Muse`** | `1` | 遠目で見やすい 3 カラムダッシュボード（時計・天気・予定・AI 使用量・音声対話 `Hey Muse` 連携）。開くとワンセグを自動停止。 |
 | **`[2] ワンセグ`** | `2` | `/dev/binder` 経由で `dtv.server` から直接映像（320×180）を取得し、Mac 側（MetalFX / Real-ESRGAN MPSGraph）で高画質化して配信。ネイティブ `SurfaceView` 全画面対応（実測 約 14〜15 fps）。 |
 | **`[3] Mac状況`** | `3` | Mac の CPU / メモリ / ディスク / プロセス監視と、IS01 本体の電池・電圧・温度・空き RAM 表示。 |
-| **`[4] モニター`** | `4` | BetterDisplay 仮想ディスプレイ（`960×480`・HiDPI OFF）＋ macOS 標準 `ScreenCaptureKit` で Wi-Fi 拡張モニター化（ワンセグとは排他動作）。 |
+| **`[4] モニター`** | `4` | BetterDisplay 仮想ディスプレイ（`960×480`・HiDPI OFF）＋ macOS 標準 `ScreenCaptureKit` 拡張モニター、および **`UxPlay` 経由の AirPlay キャスト（画面ミラーリング＋YouTube HLS）**。USB 高速転送（`adb forward` Push・最大 30fps）対応。カード内ボタンで `画質: くっきり / 30fps` と `音: Mac / IS01 / OFF` をワンタップ切替可能（標準：`960×480` くっきり ＋ 音: Mac）。 |
 
 - **`F` キー / 映像タップ**: 完全 `960×480` ゼロバー全画面表示（`SoftGuideManager.setFullScreenMode(true)` リフレクション使用）
 - **`戻る` / 画面タップ**: 全画面解除
@@ -37,6 +38,15 @@
 | --- | --- | --- | --- | --- | --- |
 | **くっきり** | `960×480`（8 fps） | **約 8.0 fps** | `0〜1 ms` | `48〜52 ms` | `92〜95 KB` |
 | **なめらか** | `640×320`（15 fps） | **約 14.9 fps** | `0 ms` | `26〜28 ms` | `34 KB` |
+
+### USB 30fps / AirPlay キャスト実測値（`adb forward` Push 経由）
+
+| モード | 送信解像度 | 音声出力 | 実測 FPS | 備考 |
+| --- | --- | --- | --- | --- |
+| **USB 映像テスト（シンプル）** | `640×320` | なし | **28.3〜30.0 fps** | 平均 6 KB |
+| **USB 映像テスト（実写級）** | `640×320` | なし | **28.0〜29.6 fps** | 平均 31 KB |
+| **AirPlay（YouTube HLS・バランス）** | `640×320`（q=58） | IS01 本体（24kHz モノラル） | **17.3〜18.1 fps** | `dropped=0`, 平均描画 `21〜22 ms` |
+| **AirPlay（YouTube HLS・標準）** | `960×480`（q=65） | **Mac mini** | **16.4〜19.0 fps** | ドットバイドット, 平均描画 `42〜53 ms` |
 
 ---
 
@@ -78,6 +88,7 @@ flowchart LR
 - `is01_screen_capture.swift` — `ScreenCaptureKit` 拡張モニターキャプチャヘルパー（Swift）
 - `export_realesrgan_fp16.py` — Real-ESRGAN ONNX モデルを FP16 バイナリへ変換
 - `lan_watch.sh` / `watch.sh` / `start_is01_muse.sh` / `remote.py` — 起動・操作スクリプト
+- `patches/uxplay-is01-hls.patch` — [FDH2/UxPlay](https://github.com/FDH2/UxPlay) 向けパッチ（複合 `video-sink` / `UXPLAY_HLS_AUDIO_SINK` / 単一ストリーム固定 `UXPLAY_HLS_SINGLE_STREAM=1` / YouTube HLS 向け `#EXT-X-DISCONTINUITY` 自動挿入 `UXPLAY_HLS_YT_DISCONTINUITY=1`）
 
 ---
 
@@ -124,7 +135,17 @@ flowchart LR
    adb install -r android-app/IS01EchoMuse.apk
    ```
 
-5. **ダッシュボードサーバー起動**
+5. **（任意）AirPlay キャスト用 `UxPlay` のビルド**
+   iPhone / iPad の画面ミラーリングと YouTube HLS キャストを使う場合のみ、`gstreamer` を導入したうえで `UxPlay` に本リポジトリのパッチを適用してビルドします。
+   ```bash
+   brew install gstreamer pkgconf
+   mkdir -p .tools
+   git clone https://github.com/FDH2/UxPlay .tools/UxPlay
+   git -C .tools/UxPlay apply ../../patches/uxplay-is01-hls.patch
+   cmake -S .tools/UxPlay -B .tools/UxPlay/build && cmake --build .tools/UxPlay/build -j4
+   ```
+
+6. **ダッシュボードサーバー起動**
    ```bash
    python3 is01_muse_server.py --port 8098
    # または

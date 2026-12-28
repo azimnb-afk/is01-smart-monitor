@@ -39,11 +39,13 @@ import java.io.DataInputStream;
 import java.io.InputStream;
 import java.lang.reflect.Method;
 import java.net.HttpURLConnection;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.net.URL;
 import java.util.Calendar;
 
 public class MainActivity extends Activity {
-    // Replace with your Mac LAN IP before building (or pass VIEW intent URL).
     private static final String DEFAULT_URL = "http://192.168.1.100:8098/";
     private static final int MENU_RELOAD = 1;
     private static final int MENU_TOGGLE_FS = 2;
@@ -62,7 +64,16 @@ public class MainActivity extends Activity {
     private volatile String activeStreamUrl = null;
     private volatile String activeStreamKind = "tv";
     private Thread tvStreamThread = null;
+    private Thread tvDrawThread = null;
     private volatile HttpURLConnection activeTvConn = null;
+    private volatile ServerSocket activeServerSocket = null;
+    private volatile Socket activeUsbSocket = null;
+    private final Object frameLock = new Object();
+    private byte[] slotBuf = new byte[128 * 1024];
+    private int slotLen = 0;
+    private long frameSeq = 0;
+    private long rxFrameTotal = 0;
+    private volatile String activeTransportMode = "http";
     private boolean isFullscreen = false;
     private String serverBaseUrl = "http://192.168.1.100:8098";
     private String lastTargetUrl = DEFAULT_URL;
@@ -75,6 +86,12 @@ public class MainActivity extends Activity {
     private Thread audioThread = null;
     private volatile AudioTrack activeTrack = null;
     private volatile HttpURLConnection activeAudioConn = null;
+    private static final int CAST_AUDIO_PORT = 18101;
+    private volatile boolean castAudioRunning = false;
+    private Thread castAudioThread = null;
+    private volatile ServerSocket activeCastAudioServer = null;
+    private volatile Socket activeCastAudioSocket = null;
+    private volatile AudioTrack activeCastAudioTrack = null;
 
     private final Runnable retryLoadRunnable = new Runnable() {
         public void run() {
@@ -429,6 +446,8 @@ public class MainActivity extends Activity {
         if (notifyJs && webView != null) {
             if ("monitor".equals(kind)) {
                 webView.loadUrl("javascript:exitMonFullscreen();");
+            } else if ("cast".equals(kind)) {
+                webView.loadUrl("javascript:exitCastFullscreen();");
             } else {
                 webView.loadUrl("javascript:exitTvFullscreen();");
             }
@@ -440,16 +459,202 @@ public class MainActivity extends Activity {
         startNativeStream(getTvStreamUrl());
     }
 
+    private int parseUsbPort(String url) {
+        int port = 18098;
+        if (url == null) {
+            return port;
+        }
+        String rest = url;
+        if (rest.startsWith("usb://")) {
+            rest = rest.substring(6);
+        }
+        int slash = rest.indexOf('/');
+        if (slash >= 0) {
+            rest = rest.substring(0, slash);
+        }
+        int colon = rest.lastIndexOf(':');
+        if (colon >= 0) {
+            rest = rest.substring(colon + 1);
+        }
+        try {
+            int p = Integer.parseInt(rest.trim());
+            if (p > 0 && p < 65536) {
+                port = p;
+            }
+        } catch (Exception ignored) {
+        }
+        return port;
+    }
+
+    private void readStreamFrames(DataInputStream dis, final int myGen, byte[] rxBuf) throws Exception {
+        while (nativeTvFsRunning && streamGen == myGen) {
+            int len = dis.readInt();
+            if (len == 0) {
+                continue;
+            }
+            if (len == -1) {
+                Log.i("IS01Muse", "NativeFS EOF signal received (" + activeStreamKind + ")");
+                uiHandler.post(new Runnable() {
+                    public void run() {
+                        if (nativeTvFsRunning && streamGen == myGen) {
+                            exitNativeTvFullscreen(true);
+                        }
+                    }
+                });
+                return;
+            }
+            if (len < 0 || len > 512 * 1024) {
+                Log.w("IS01Muse", "NativeFS bad len=" + len);
+                break;
+            }
+            if (len > rxBuf.length) {
+                rxBuf = new byte[len];
+            }
+            dis.readFully(rxBuf, 0, len);
+            synchronized (frameLock) {
+                if (!nativeTvFsRunning || streamGen != myGen) {
+                    return;
+                }
+                byte[] prev = slotBuf;
+                slotBuf = rxBuf;
+                slotLen = len;
+                frameSeq++;
+                rxFrameTotal++;
+                rxBuf = (prev != null) ? prev : new byte[len];
+                frameLock.notifyAll();
+            }
+        }
+    }
+
     private void startNativeStream(final String streamUrl) {
         if (nativeTvFsRunning) {
             return;
         }
         final int myGen = ++streamGen;
+        final boolean isUsb = (streamUrl != null && streamUrl.startsWith("usb://"));
+        final String mode = isUsb ? "usb" : "http";
+        activeTransportMode = mode;
+        synchronized (frameLock) {
+            slotLen = 0;
+            frameSeq = 0;
+            rxFrameTotal = 0;
+        }
         nativeTvFsRunning = true;
-        Log.i("IS01Muse", "NativeFS starting (" + activeStreamKind + "): " + streamUrl);
+        Log.i("IS01Muse", "NativeFS starting (" + activeStreamKind + ", mode=" + mode + "): " + streamUrl);
+
         tvStreamThread = new Thread(new Runnable() {
             public void run() {
-                byte[] frameBuf = new byte[128 * 1024];
+                byte[] rxBuf = new byte[128 * 1024];
+                if (isUsb) {
+                    int port = parseUsbPort(streamUrl);
+                    ServerSocket ss = null;
+                    try {
+                        ss = new ServerSocket(port, 2, InetAddress.getByName("127.0.0.1"));
+                        ss.setReuseAddress(true);
+                        ss.setSoTimeout(1000);
+                        activeServerSocket = ss;
+                        Log.i("IS01Muse", "NativeFS USB listening on 127.0.0.1:" + port);
+                        while (nativeTvFsRunning && streamGen == myGen) {
+                            Socket sock = null;
+                            try {
+                                sock = ss.accept();
+                            } catch (java.net.SocketTimeoutException ste) {
+                                continue;
+                            }
+                            if (sock == null) {
+                                continue;
+                            }
+                            try {
+                                if (!nativeTvFsRunning || streamGen != myGen) {
+                                    break;
+                                }
+                                activeUsbSocket = sock;
+                                sock.setTcpNoDelay(true);
+                                sock.setSoTimeout(4000);
+                                sock.setReceiveBufferSize(64 * 1024);
+                                Log.i("IS01Muse", "NativeFS USB client accepted");
+                                DataInputStream dis = new DataInputStream(new BufferedInputStream(sock.getInputStream(), 32768));
+                                readStreamFrames(dis, myGen, rxBuf);
+                            } catch (Exception e) {
+                                if (nativeTvFsRunning && streamGen == myGen) {
+                                    Log.w("IS01Muse", "NativeFS USB err: " + e.toString());
+                                }
+                            } finally {
+                                if (activeUsbSocket == sock) {
+                                    activeUsbSocket = null;
+                                }
+                                if (sock != null) {
+                                    try {
+                                        sock.close();
+                                    } catch (Exception ignored) {
+                                    }
+                                }
+                            }
+                        }
+                    } catch (Exception e) {
+                        if (nativeTvFsRunning && streamGen == myGen) {
+                            Log.w("IS01Muse", "NativeFS USB bind err: " + e.toString());
+                        }
+                    } finally {
+                        if (activeServerSocket == ss) {
+                            activeServerSocket = null;
+                        }
+                        if (ss != null) {
+                            try {
+                                ss.close();
+                            } catch (Exception ignored) {
+                            }
+                        }
+                    }
+                } else {
+                    while (nativeTvFsRunning && streamGen == myGen) {
+                        HttpURLConnection conn = null;
+                        try {
+                            conn = (HttpURLConnection) new URL(streamUrl).openConnection();
+                            if (streamGen != myGen || !nativeTvFsRunning) {
+                                break;
+                            }
+                            activeTvConn = conn;
+                            conn.setRequestMethod("GET");
+                            conn.setConnectTimeout(3000);
+                            conn.setReadTimeout(4000);
+                            int code = conn.getResponseCode();
+                            if (code != 200) {
+                                Log.w("IS01Muse", "NativeFS HTTP " + code);
+                                Thread.sleep(400);
+                                continue;
+                            }
+                            DataInputStream dis = new DataInputStream(new BufferedInputStream(conn.getInputStream(), 32768));
+                            readStreamFrames(dis, myGen, rxBuf);
+                        } catch (Exception e) {
+                            if (nativeTvFsRunning && streamGen == myGen) {
+                                Log.w("IS01Muse", "NativeFS err: " + e.toString());
+                                try {
+                                    Thread.sleep(400);
+                                } catch (InterruptedException ie) {
+                                    break;
+                                }
+                            }
+                        } finally {
+                            if (activeTvConn == conn) {
+                                activeTvConn = null;
+                            }
+                            if (conn != null) {
+                                try {
+                                    conn.disconnect();
+                                } catch (Exception ignored) {
+                                }
+                            }
+                        }
+                    }
+                }
+                Log.i("IS01Muse", "NativeFS rx stopped (" + mode + ")");
+            }
+        }, "IS01StreamRx");
+
+        tvDrawThread = new Thread(new Runnable() {
+            public void run() {
+                byte[] drawBuf = new byte[128 * 1024];
                 BitmapFactory.Options opts = new BitmapFactory.Options();
                 opts.inPreferredConfig = Bitmap.Config.RGB_565;
                 opts.inDither = false;
@@ -465,172 +670,420 @@ public class MainActivity extends Activity {
                 int lastBW = -1;
                 int lastBH = -1;
                 int blackClearsLeft = 3;
+                long lastSeq = 0;
 
                 long statStart = System.currentTimeMillis();
+                long statRxBase = 0;
                 int statFrames = 0;
                 long statDecMs = 0;
                 long statDrawMs = 0;
                 long statBytes = 0;
 
                 while (nativeTvFsRunning && streamGen == myGen) {
-                    HttpURLConnection conn = null;
-                    try {
-                        conn = (HttpURLConnection) new URL(streamUrl).openConnection();
-                        if (streamGen != myGen || !nativeTvFsRunning) {
+                    int len = 0;
+                    long curSeq = 0;
+                    long curRxTotal = 0;
+                    synchronized (frameLock) {
+                        while (nativeTvFsRunning && streamGen == myGen && frameSeq == lastSeq) {
+                            try {
+                                frameLock.wait(500);
+                            } catch (InterruptedException ie) {
+                                return;
+                            }
+                        }
+                        if (!nativeTvFsRunning || streamGen != myGen) {
                             break;
                         }
-                        activeTvConn = conn;
-                        conn.setRequestMethod("GET");
-                        conn.setConnectTimeout(3000);
-                        conn.setReadTimeout(4000);
-                        int code = conn.getResponseCode();
-                        if (code != 200) {
-                            Log.w("IS01Muse", "NativeFS HTTP " + code);
-                            Thread.sleep(400);
+                        if (slotLen <= 0 || slotBuf == null) {
                             continue;
                         }
-                        DataInputStream dis = new DataInputStream(new BufferedInputStream(conn.getInputStream(), 16384));
-                        blackClearsLeft = 3;
-                        while (nativeTvFsRunning && streamGen == myGen) {
-                            int len = dis.readInt();
-                            if (len == 0) {
-                                continue;
-                            }
-                            if (len < 0 || len > 512 * 1024) {
-                                Log.w("IS01Muse", "NativeFS bad len=" + len);
-                                break;
-                            }
-                            if (len > frameBuf.length) {
-                                frameBuf = new byte[len];
-                            }
-                            dis.readFully(frameBuf, 0, len);
+                        byte[] prev = drawBuf;
+                        drawBuf = slotBuf;
+                        len = slotLen;
+                        curSeq = frameSeq;
+                        curRxTotal = rxFrameTotal;
+                        slotBuf = (prev != null) ? prev : new byte[len];
+                        slotLen = 0;
+                    }
+                    lastSeq = curSeq;
 
-                            long t0 = System.currentTimeMillis();
-                            Bitmap bmp = BitmapFactory.decodeByteArray(frameBuf, 0, len, opts);
-                            long t1 = System.currentTimeMillis();
-                            if (bmp == null) {
-                                continue;
-                            }
-                            try {
-                                SurfaceHolder holder = (fsSurfaceView != null) ? fsSurfaceView.getHolder() : null;
-                                int sw;
-                                int sh;
-                                boolean ready;
-                                synchronized (surfaceLock) {
-                                    ready = surfaceReady && nativeTvFsRunning && streamGen == myGen;
-                                    sw = surfaceW;
-                                    sh = surfaceH;
-                                }
-                                if (ready && holder != null && sw > 0 && sh > 0) {
-                                    int bw = bmp.getWidth();
-                                    int bh = bmp.getHeight();
-                                    if (sw != lastSW || sh != lastSH || bw != lastBW || bh != lastBH) {
-                                        lastSW = sw;
-                                        lastSH = sh;
-                                        lastBW = bw;
-                                        lastBH = bh;
-                                        blackClearsLeft = 3;
-                                        if (bw > 0 && bh > 0) {
-                                            int dw = sw;
-                                            int dh = (sw * bh) / bw;
-                                            if (dh > sh) {
-                                                dh = sh;
-                                                dw = (sh * bw) / bh;
-                                            }
-                                            int left = (sw - dw) / 2;
-                                            int top = (sh - dh) / 2;
-                                            dstRect.set(left, top, left + dw, top + dh);
-                                        } else {
-                                            dstRect.set(0, 0, sw, sh);
-                                        }
-                                    }
-                                    Canvas c = holder.lockCanvas();
-                                    if (c != null) {
-                                        try {
-                                            if (blackClearsLeft > 0) {
-                                                c.drawColor(Color.BLACK);
-                                                blackClearsLeft--;
-                                            }
-                                            c.drawBitmap(bmp, null, dstRect, drawPaint);
-                                        } finally {
-                                            holder.unlockCanvasAndPost(c);
-                                        }
-                                    }
-                                    long t2 = System.currentTimeMillis();
-                                    statFrames++;
-                                    statDecMs += (t1 - t0);
-                                    statDrawMs += (t2 - t1);
-                                    statBytes += len;
-                                    long now = t2;
-                                    if (now - statStart >= 3000) {
-                                        float elapsed = (now - statStart) / 1000.0f;
-                                        float fps = (elapsed > 0f) ? (statFrames / elapsed) : 0f;
-                                        long avgDec = (statFrames > 0) ? (statDecMs / statFrames) : 0;
-                                        long avgDraw = (statFrames > 0) ? (statDrawMs / statFrames) : 0;
-                                        long avgKb = (statFrames > 0) ? ((statBytes / statFrames) / 1024) : 0;
-                                        Log.i("IS01Muse", "NativeFS fps=" + String.format("%.1f", fps)
-                                            + " frames=" + statFrames
-                                            + " avgDecMs=" + avgDec
-                                            + " avgDrawMs=" + avgDraw
-                                            + " avgKB=" + avgKb
-                                            + " src=" + bw + "x" + bh
-                                            + " dst=" + dstRect.width() + "x" + dstRect.height());
-                                        statStart = now;
-                                        statFrames = 0;
-                                        statDecMs = 0;
-                                        statDrawMs = 0;
-                                        statBytes = 0;
-                                    }
-                                }
-                            } finally {
-                                bmp.recycle();
-                            }
+                    long t0 = System.currentTimeMillis();
+                    Bitmap bmp = BitmapFactory.decodeByteArray(drawBuf, 0, len, opts);
+                    long t1 = System.currentTimeMillis();
+                    if (bmp == null) {
+                        continue;
+                    }
+                    try {
+                        SurfaceHolder holder = (fsSurfaceView != null) ? fsSurfaceView.getHolder() : null;
+                        int sw;
+                        int sh;
+                        boolean ready;
+                        synchronized (surfaceLock) {
+                            ready = surfaceReady && nativeTvFsRunning && streamGen == myGen;
+                            sw = surfaceW;
+                            sh = surfaceH;
                         }
-                    } catch (Exception e) {
-                        if (nativeTvFsRunning && streamGen == myGen) {
-                            Log.w("IS01Muse", "NativeFS err: " + e.toString());
-                            try {
-                                Thread.sleep(400);
-                            } catch (InterruptedException ie) {
-                                break;
+                        if (ready && holder != null && sw > 0 && sh > 0) {
+                            int bw = bmp.getWidth();
+                            int bh = bmp.getHeight();
+                            if (sw != lastSW || sh != lastSH || bw != lastBW || bh != lastBH) {
+                                lastSW = sw;
+                                lastSH = sh;
+                                lastBW = bw;
+                                lastBH = bh;
+                                blackClearsLeft = 3;
+                                if (bw > 0 && bh > 0) {
+                                    int dw = sw;
+                                    int dh = (sw * bh) / bw;
+                                    if (dh > sh) {
+                                        dh = sh;
+                                        dw = (sh * bw) / bh;
+                                    }
+                                    int left = (sw - dw) / 2;
+                                    int top = (sh - dh) / 2;
+                                    dstRect.set(left, top, left + dw, top + dh);
+                                } else {
+                                    dstRect.set(0, 0, sw, sh);
+                                }
+                            }
+                            Canvas c = holder.lockCanvas();
+                            if (c != null) {
+                                try {
+                                    if (blackClearsLeft > 0) {
+                                        c.drawColor(Color.BLACK);
+                                        blackClearsLeft--;
+                                    }
+                                    c.drawBitmap(bmp, null, dstRect, drawPaint);
+                                } finally {
+                                    holder.unlockCanvasAndPost(c);
+                                }
+                            }
+                            long t2 = System.currentTimeMillis();
+                            statFrames++;
+                            statDecMs += (t1 - t0);
+                            statDrawMs += (t2 - t1);
+                            statBytes += len;
+                            long now = t2;
+                            if (now - statStart >= 3000) {
+                                float elapsed = (now - statStart) / 1000.0f;
+                                float fps = (elapsed > 0f) ? (statFrames / elapsed) : 0f;
+                                long rxFrames = curRxTotal - statRxBase;
+                                long dropped = rxFrames - statFrames;
+                                if (dropped < 0) dropped = 0;
+                                long avgDec = (statFrames > 0) ? (statDecMs / statFrames) : 0;
+                                long avgDraw = (statFrames > 0) ? (statDrawMs / statFrames) : 0;
+                                long avgKb = (statFrames > 0) ? ((statBytes / statFrames) / 1024) : 0;
+                                Log.i("IS01Muse", "NativeFS fps=" + String.format("%.1f", fps)
+                                    + " frames=" + statFrames
+                                    + " rxFrames=" + rxFrames
+                                    + " dropped=" + dropped
+                                    + " avgDecMs=" + avgDec
+                                    + " avgDrawMs=" + avgDraw
+                                    + " avgKB=" + avgKb
+                                    + " mode=" + mode
+                                    + " src=" + bw + "x" + bh
+                                    + " dst=" + dstRect.width() + "x" + dstRect.height());
+                                statStart = now;
+                                statRxBase = curRxTotal;
+                                statFrames = 0;
+                                statDecMs = 0;
+                                statDrawMs = 0;
+                                statBytes = 0;
                             }
                         }
                     } finally {
-                        if (activeTvConn == conn) {
-                            activeTvConn = null;
-                        }
-                        if (conn != null) {
-                            try {
-                                conn.disconnect();
-                            } catch (Exception ignored) {
-                            }
-                        }
+                        bmp.recycle();
                     }
                 }
-                Log.i("IS01Muse", "NativeFS stopped");
+                Log.i("IS01Muse", "NativeFS draw stopped (" + mode + ")");
             }
-        }, "IS01TvStream");
+        }, "IS01StreamDraw");
+
         try {
-            tvStreamThread.setPriority(Thread.MAX_PRIORITY - 1);
+            tvStreamThread.setPriority(Thread.NORM_PRIORITY);
+            tvDrawThread.setPriority(Thread.NORM_PRIORITY + 2);
         } catch (Exception ignored) {
         }
+        tvDrawThread.start();
         tvStreamThread.start();
     }
 
     private void stopNativeTvStream() {
         streamGen++;
         nativeTvFsRunning = false;
+        ServerSocket ss = activeServerSocket;
+        activeServerSocket = null;
+        if (ss != null) {
+            try {
+                ss.close();
+            } catch (Exception ignored) {
+            }
+        }
+        Socket sock = activeUsbSocket;
+        activeUsbSocket = null;
+        if (sock != null) {
+            try {
+                sock.close();
+            } catch (Exception ignored) {
+            }
+        }
         HttpURLConnection c = activeTvConn;
+        activeTvConn = null;
         if (c != null) {
             try {
                 c.disconnect();
             } catch (Exception ignored) {
             }
         }
-        Thread th = tvStreamThread;
+        synchronized (frameLock) {
+            frameLock.notifyAll();
+        }
+        Thread rx = tvStreamThread;
+        if (rx != null) {
+            rx.interrupt();
+            tvStreamThread = null;
+        }
+        Thread dr = tvDrawThread;
+        if (dr != null) {
+            dr.interrupt();
+            tvDrawThread = null;
+        }
+    }
+
+    private void startCastAudioServer() {
+        if (castAudioRunning) {
+            return;
+        }
+        castAudioRunning = true;
+        castAudioThread = new Thread(new Runnable() {
+            public void run() {
+                ServerSocket ss = null;
+                try {
+                    ss = new ServerSocket(CAST_AUDIO_PORT, 2, InetAddress.getByName("127.0.0.1"));
+                    ss.setReuseAddress(true);
+                    ss.setSoTimeout(1000);
+                    activeCastAudioServer = ss;
+                    Log.i("IS01Muse", "CastAudio listening on 127.0.0.1:" + CAST_AUDIO_PORT);
+                    while (castAudioRunning) {
+                        Socket sock = null;
+                        try {
+                            sock = ss.accept();
+                        } catch (java.net.SocketTimeoutException ste) {
+                            continue;
+                        }
+                        if (sock == null) {
+                            continue;
+                        }
+                        try {
+                            if (!castAudioRunning) {
+                                break;
+                            }
+                            activeCastAudioSocket = sock;
+                            sock.setTcpNoDelay(true);
+                            sock.setSoTimeout(2500);
+                            sock.setReceiveBufferSize(32 * 1024);
+                            playCastAudioSocket(sock);
+                        } catch (Exception e) {
+                            if (castAudioRunning) {
+                                Log.w("IS01Muse", "CastAudio session err: " + e.toString());
+                            }
+                        } finally {
+                            if (activeCastAudioSocket == sock) {
+                                activeCastAudioSocket = null;
+                            }
+                            try {
+                                sock.close();
+                            } catch (Exception ignored) {
+                            }
+                        }
+                    }
+                } catch (Exception e) {
+                    if (castAudioRunning) {
+                        Log.w("IS01Muse", "CastAudio bind err: " + e.toString());
+                    }
+                } finally {
+                    if (activeCastAudioServer == ss) {
+                        activeCastAudioServer = null;
+                    }
+                    if (ss != null) {
+                        try {
+                            ss.close();
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    Log.i("IS01Muse", "CastAudio server stopped");
+                }
+            }
+        }, "IS01CastAudio");
+        try {
+            castAudioThread.setPriority(Thread.NORM_PRIORITY + 1);
+        } catch (Exception ignored) {
+        }
+        castAudioThread.start();
+    }
+
+    private void stopCastAudioServer() {
+        castAudioRunning = false;
+        ServerSocket ss = activeCastAudioServer;
+        activeCastAudioServer = null;
+        if (ss != null) {
+            try {
+                ss.close();
+            } catch (Exception ignored) {
+            }
+        }
+        Socket sock = activeCastAudioSocket;
+        activeCastAudioSocket = null;
+        if (sock != null) {
+            try {
+                sock.close();
+            } catch (Exception ignored) {
+            }
+        }
+        AudioTrack t = activeCastAudioTrack;
+        activeCastAudioTrack = null;
+        if (t != null) {
+            try {
+                t.stop();
+            } catch (Exception ignored) {
+            }
+        }
+        Thread th = castAudioThread;
         if (th != null) {
             th.interrupt();
-            tvStreamThread = null;
+            castAudioThread = null;
+        }
+    }
+
+    private void playCastAudioSocket(Socket sock) throws Exception {
+        DataInputStream dis = new DataInputStream(new BufferedInputStream(sock.getInputStream(), 16384));
+        byte[] hdr = new byte[8];
+        dis.readFully(hdr, 0, 8);
+        if (hdr[0] != 'P' || hdr[1] != 'C' || hdr[2] != 'M' || hdr[3] != '1') {
+            Log.w("IS01Muse", "CastAudio bad header");
+            return;
+        }
+        int sampleRate = ((hdr[4] & 0xFF) << 8) | (hdr[5] & 0xFF);
+        if (sampleRate < 8000 || sampleRate > 48000) {
+            sampleRate = 44100;
+        }
+        int channels = hdr[6] & 0xFF;
+        if (channels != 1 && channels != 2) {
+            channels = 2;
+        }
+        int frameBytes = channels * 2;
+        int chCfg = (channels == 2)
+            ? AudioFormat.CHANNEL_CONFIGURATION_STEREO
+            : AudioFormat.CHANNEL_CONFIGURATION_MONO;
+        int minBuf = AudioTrack.getMinBufferSize(sampleRate, chCfg, AudioFormat.ENCODING_PCM_16BIT);
+        int bufSize = (minBuf > 0) ? Math.max(minBuf * 2, 12288) : 12288;
+
+        AudioTrack track = null;
+        long totalBytes = 0;
+        try {
+            try {
+                AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+                if (am != null) {
+                    int curVol = am.getStreamVolume(AudioManager.STREAM_MUSIC);
+                    int maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+                    if (curVol == 0 && maxVol > 0) {
+                        int targetVol = Math.max(1, (maxVol * 7) / 10);
+                        am.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0);
+                        Log.i("IS01Muse", "CastAudio auto-unmute vol=0->" + targetVol + "/" + maxVol);
+                    }
+                }
+            } catch (Exception ve) {
+                Log.w("IS01Muse", "CastAudio AudioManager err: " + ve.toString());
+            }
+
+            track = new AudioTrack(
+                AudioManager.STREAM_MUSIC,
+                sampleRate,
+                chCfg,
+                AudioFormat.ENCODING_PCM_16BIT,
+                bufSize,
+                AudioTrack.MODE_STREAM
+            );
+            if (track.getState() != AudioTrack.STATE_INITIALIZED) {
+                Log.w("IS01Muse", "CastAudio AudioTrack uninitialized rate=" + sampleRate + " ch=" + channels + " minBuf=" + minBuf);
+                return;
+            }
+            activeCastAudioTrack = track;
+            track.play();
+            Log.i("IS01Muse", "CastAudio started rate=" + sampleRate + " ch=" + channels + " buf=" + bufSize);
+
+            // Lead-in silence (~50ms) aligned to frameBytes to wake speaker cleanly.
+            int leadSamples = sampleRate / 20;
+            byte[] leadSilence = new byte[leadSamples * frameBytes];
+            track.write(leadSilence, 0, leadSilence.length);
+
+            byte[] buf = new byte[4096];
+            byte[] carry = new byte[frameBytes];
+            int carryLen = 0;
+            long lastLog = System.currentTimeMillis();
+            while (castAudioRunning) {
+                int n;
+                try {
+                    n = dis.read(buf);
+                } catch (java.net.SocketTimeoutException ste) {
+                    break;
+                }
+                if (n <= 0) {
+                    break;
+                }
+                int pos = 0;
+                if (carryLen > 0) {
+                    int need = frameBytes - carryLen;
+                    if (n < need) {
+                        System.arraycopy(buf, 0, carry, carryLen, n);
+                        carryLen += n;
+                        continue;
+                    }
+                    System.arraycopy(buf, 0, carry, carryLen, need);
+                    track.write(carry, 0, frameBytes);
+                    totalBytes += frameBytes;
+                    pos = need;
+                    carryLen = 0;
+                }
+                int rem = n - pos;
+                int aligned = (rem / frameBytes) * frameBytes;
+                if (aligned > 0) {
+                    if (pos == 0) {
+                        track.write(buf, 0, aligned);
+                    } else {
+                        byte[] tmp = new byte[aligned];
+                        System.arraycopy(buf, pos, tmp, 0, aligned);
+                        track.write(tmp, 0, aligned);
+                    }
+                    totalBytes += aligned;
+                    pos += aligned;
+                }
+                int tail = n - pos;
+                if (tail > 0) {
+                    System.arraycopy(buf, pos, carry, 0, tail);
+                    carryLen = tail;
+                }
+                long now = System.currentTimeMillis();
+                if (now - lastLog >= 3000) {
+                    Log.i("IS01Muse", "CastAudio rxKB=" + (totalBytes / 1024) + " rate=" + sampleRate + " ch=" + channels);
+                    lastLog = now;
+                }
+            }
+        } finally {
+            if (activeCastAudioTrack == track) {
+                activeCastAudioTrack = null;
+            }
+            if (track != null) {
+                try {
+                    track.stop();
+                } catch (Exception ignored) {
+                }
+                try {
+                    track.release();
+                } catch (Exception ignored) {
+                }
+            }
+            Log.i("IS01Muse", "CastAudio stopped rxKB=" + (totalBytes / 1024));
         }
     }
 
@@ -1070,6 +1523,8 @@ public class MainActivity extends Activity {
             if (isFullscreen) {
                 if ("monitor".equals(activeStreamKind)) {
                     webView.loadUrl("javascript:exitMonFullscreen();");
+                } else if ("cast".equals(activeStreamKind)) {
+                    webView.loadUrl("javascript:exitCastFullscreen();");
                 } else {
                     webView.loadUrl("javascript:exitTvFullscreen();");
                 }
@@ -1122,6 +1577,7 @@ public class MainActivity extends Activity {
         uiHandler.removeCallbacks(brightnessTicker);
         uiHandler.postDelayed(brightnessTicker, 60000);
         startAudioLoop();
+        startCastAudioServer();
     }
 
     protected void onPause() {
@@ -1138,6 +1594,7 @@ public class MainActivity extends Activity {
         super.onStop();
         stopNativeTvStream();
         stopAudioLoop();
+        stopCastAudioServer();
         Window w = getWindow();
         if (w != null) {
             w.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -1151,6 +1608,7 @@ public class MainActivity extends Activity {
         uiHandler.removeCallbacks(brightnessTicker);
         releaseWifiLock();
         stopNativeTvStream();
+        stopCastAudioServer();
         if (webView != null) {
             webView.stopLoading();
             webView.destroy();

@@ -21,6 +21,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -1067,6 +1068,238 @@ class TvProcessManager:
             self.log_fp = None
 
 
+class UsbStreamPusher:
+    """Pushes length-prefixed JPEG frames to IS01 ServerSocket via adb forward."""
+
+    SERIAL = IS01_SERIAL
+    USB_PORT = 18098
+
+    def __init__(self):
+        self.prefer_usb = True
+        self._available = False
+        self._checked_at = 0.0
+        self._forwarded = False
+        self._task = None
+        self._source_mgr = None
+        self._writer = None
+        self._lock = asyncio.Lock()
+        self.pushing = False
+        self.active_mode = ""
+        self.cast_video_ready_at = 0.0
+
+    def is_usb_available(self):
+        return self._available
+
+    def status_dict(self):
+        return {
+            "available": self._available,
+            "prefer_usb": self.prefer_usb,
+            "pushing": self.pushing,
+            "port": self.USB_PORT,
+            "mode": self.active_mode,
+        }
+
+    async def check_adb_connected(self, force=False):
+        now = time.monotonic()
+        if not force and (now - self._checked_at) < 5.0:
+            return self._available
+        self._checked_at = now
+        ok = False
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *_adb_cmd("get-state"),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=2.5)
+            ok = (proc.returncode == 0 and out.decode("utf-8", "replace").strip() == "device")
+        except Exception:
+            ok = False
+        if not ok:
+            self._forwarded = False
+        self._available = ok
+        return ok
+
+    async def ensure_forward(self):
+        if not await self.check_adb_connected(force=True):
+            return False
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *_adb_cmd("forward", "tcp:%d" % self.USB_PORT, "tcp:%d" % self.USB_PORT),
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _, err = await asyncio.wait_for(proc.communicate(), timeout=3.0)
+            if proc.returncode == 0:
+                self._forwarded = True
+                return True
+            logging.warning("USB forward failed: %s", err.decode("utf-8", "replace").strip()[:120])
+            self._forwarded = False
+            return False
+        except Exception as exc:
+            logging.warning("USB forward error: %s", exc)
+            self._forwarded = False
+            return False
+
+    async def start_push(self, source_mgr, mode_name="", send_eof_on_stop=False):
+        if not self.prefer_usb:
+            return False
+        if not await self.ensure_forward():
+            return False
+        async with self._lock:
+            await self._stop_unlocked(send_eof=False)
+            self._source_mgr = source_mgr
+            self.active_mode = mode_name
+            self.cast_video_ready_at = 0.0
+            self.pushing = True
+            self._task = asyncio.create_task(self._push_loop(source_mgr, mode_name, send_eof_on_stop))
+            return True
+
+    async def stop_push(self, source_mgr=None, send_eof=False):
+        async with self._lock:
+            if source_mgr is not None and self._source_mgr is not source_mgr:
+                return
+            await self._stop_unlocked(send_eof=send_eof)
+
+    async def _close_writer(self, send_eof=False):
+        w = self._writer
+        self._writer = None
+        if w is None:
+            return
+        if send_eof:
+            try:
+                w.write(b"\xff\xff\xff\xff")
+                await asyncio.wait_for(w.drain(), timeout=0.6)
+            except Exception:
+                pass
+        try:
+            w.close()
+            await asyncio.wait_for(w.wait_closed(), timeout=0.6)
+        except Exception:
+            pass
+
+    async def _stop_unlocked(self, send_eof=False):
+        t = self._task
+        self._task = None
+        self.pushing = False
+        self.active_mode = ""
+        self.cast_video_ready_at = 0.0
+        self._source_mgr = None
+        if send_eof:
+            await self._close_writer(send_eof=True)
+        if t and not t.done():
+            t.cancel()
+            await asyncio.gather(t, return_exceptions=True)
+        await self._close_writer(send_eof=False)
+
+    async def _connect_is01(self):
+        deadline = time.monotonic() + 4.5
+        while time.monotonic() < deadline:
+            try:
+                reader, writer = await asyncio.wait_for(
+                    asyncio.open_connection("127.0.0.1", self.USB_PORT),
+                    timeout=0.8,
+                )
+                sock = writer.get_extra_info("socket")
+                if sock is not None:
+                    try:
+                        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 64 * 1024)
+                    except Exception:
+                        pass
+                # Probe immediately: adb forward accepts locally even if remote port isn't open yet.
+                writer.write(b"\x00\x00\x00\x00")
+                await asyncio.wait_for(writer.drain(), timeout=0.5)
+                await asyncio.sleep(0.05)
+                if reader.at_eof():
+                    writer.close()
+                    await asyncio.sleep(0.15)
+                    continue
+                return reader, writer
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                await asyncio.sleep(0.15)
+        return None, None
+
+    async def _push_loop(self, source_mgr, mode_name, send_eof_on_stop):
+        eof_sent = False
+        try:
+            logging.info("UsbStreamPusher connecting (%s, port=%d)...", mode_name, self.USB_PORT)
+            reader, writer = await self._connect_is01()
+            if writer is None:
+                logging.warning("UsbStreamPusher connect timeout (%s)", mode_name)
+                return
+            self._writer = writer
+            logging.info("UsbStreamPusher connected (%s)", mode_name)
+            last_seq = 0
+            last_send_at = 0.0
+            warmup_resends = 3
+            keepalive = b"\x00\x00\x00\x00"
+            while self.pushing and source_mgr.running:
+                if hasattr(source_mgr, "touch_client"):
+                    source_mgr.touch_client()
+                min_interval = 0.048 if getattr(source_mgr, "audio_active", False) else 0.0
+                if min_interval > 0.0 and last_send_at > 0.0:
+                    remain = min_interval - (time.monotonic() - last_send_at)
+                    if remain > 0.002:
+                        await asyncio.sleep(remain)
+                        if not self.pushing or not source_mgr.running:
+                            break
+                jpg = None
+                cur_seq = last_seq
+                wait_sec = 0.25 if warmup_resends > 0 else 1.0
+                async with source_mgr._frame_cond:
+                    if source_mgr.seq == last_seq:
+                        try:
+                            await asyncio.wait_for(
+                                source_mgr._frame_cond.wait_for(
+                                    lambda: (not source_mgr.running) or (not self.pushing) or (source_mgr.seq != last_seq)
+                                ),
+                                timeout=wait_sec,
+                            )
+                        except asyncio.TimeoutError:
+                            pass
+                    if not source_mgr.running or not self.pushing:
+                        break
+                    if source_mgr.seq != last_seq and source_mgr.latest_jpeg is not None:
+                        jpg = source_mgr.latest_jpeg
+                        cur_seq = source_mgr.seq
+                    elif warmup_resends > 0 and source_mgr.latest_jpeg is not None:
+                        jpg = source_mgr.latest_jpeg
+                        warmup_resends -= 1
+                if jpg is None:
+                    writer.write(keepalive)
+                    await asyncio.wait_for(writer.drain(), timeout=1.5)
+                    continue
+                if reader.at_eof():
+                    logging.info("UsbStreamPusher remote EOF (%s)", mode_name)
+                    break
+                last_seq = cur_seq
+                last_send_at = time.monotonic()
+                writer.write(struct.pack(">I", len(jpg)) + jpg)
+                await asyncio.wait_for(writer.drain(), timeout=2.0)
+                if mode_name == "cast" and self.cast_video_ready_at == 0.0:
+                    self.cast_video_ready_at = time.monotonic()
+                    logging.info("UsbStreamPusher first cast frame delivered")
+
+            if send_eof_on_stop and self._writer is not None:
+                eof_sent = True
+                await self._close_writer(send_eof=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logging.info("UsbStreamPusher ended (%s): %s", mode_name, exc)
+        finally:
+            if not eof_sent:
+                await self._close_writer(send_eof=False)
+            if self._source_mgr is source_mgr:
+                self.pushing = False
+                self.active_mode = ""
+                self.cast_video_ready_at = 0.0
+                self._source_mgr = None
+
+
 class MonitorManager:
     """Manages extended display ScreenCaptureKit helper (is01_screen_capture)."""
 
@@ -1074,9 +1307,11 @@ class MonitorManager:
     PRESETS = {
         "crisp": {"width": 960, "fps": 8, "quality": 0.72, "label": "くっきり"},
         "smooth": {"width": 640, "fps": 15, "quality": 0.62, "label": "なめらか"},
+        "turbo": {"width": 640, "fps": 30, "quality": 0.55, "label": "30fps"},
     }
 
-    def __init__(self):
+    def __init__(self, usb_pusher=None):
+        self.usb_pusher = usb_pusher
         self.proc = None
         self.reader_task = None
         self.watchdog_task = None
@@ -1093,6 +1328,7 @@ class MonitorManager:
         self._frame_cond = asyncio.Condition()
         self.stream_clients = 0
         self.last_client_seen_at = 0.0
+        self._cached_displays = []
 
     def touch_client(self):
         self.last_client_seen_at = time.monotonic()
@@ -1126,7 +1362,7 @@ class MonitorManager:
             await asyncio.sleep(5.0)
             if not self.running:
                 continue
-            if self.stream_clients > 0:
+            if self.stream_clients > 0 or (self.usb_pusher is not None and self.usb_pusher.pushing and self.usb_pusher._source_mgr is self):
                 self.touch_client()
                 continue
             if (time.monotonic() - self.last_client_seen_at) > 15.0:
@@ -1166,19 +1402,24 @@ class MonitorManager:
         except Exception as exc:
             return {"ok": False, "error": str(exc)[:120], "displays": []}
 
-    async def list_displays(self):
+    async def list_displays(self, force=False):
+        if self.running and not force and self._cached_displays:
+            return {"ok": True, "displays": list(self._cached_displays), "cached": True}
         res = await self._run_list_once()
         if res.get("ok") and not res.get("displays"):
             await self._wake_display()
             await asyncio.sleep(0.8)
             res = await self._run_list_once()
         if not res.get("ok"):
+            if self.running and self._cached_displays:
+                return {"ok": True, "displays": list(self._cached_displays), "cached": True}
             return res
         ext = []
         for d in res["displays"]:
             if (not d.get("main")) or d.get("name") == "IS01 Desk":
                 ext.append(d)
         ext.sort(key=lambda x: (0 if x.get("name") == "IS01 Desk" else 1, str(x.get("name") or "")))
+        self._cached_displays = list(ext)
         return {"ok": True, "displays": ext}
 
     async def _read_frames_loop(self, proc):
@@ -1243,6 +1484,8 @@ class MonitorManager:
             self._frame_cond.notify_all()
 
     async def stop(self):
+        if self.usb_pusher is not None:
+            await self.usb_pusher.stop_push(source_mgr=self, send_eof=False)
         async with self.lock:
             await self._stop_unlocked()
             self.display_uuid = ""
@@ -1409,6 +1652,678 @@ class MonitorManager:
         finally:
             self.stream_clients = max(0, self.stream_clients - 1)
             logging.info("Monitor native stream disconnected (clients=%d)", self.stream_clients)
+        return resp
+
+
+class UsbAudioPusher:
+    """Streams S16LE mono PCM audio to IS01 CastAudio ServerSocket via adb forward."""
+
+    SERIAL = IS01_SERIAL
+    AUDIO_PORT = 18101
+    SAMPLE_RATE = 24000
+    CHANNELS = 1
+    MAX_QUEUE_CHUNKS = 12
+
+    def __init__(self):
+        self._forwarded = False
+        self._queue = asyncio.Queue()
+        self._task = None
+        self._writer = None
+        self._lock = asyncio.Lock()
+        self.streaming = False
+
+    async def ensure_forward(self):
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *_adb_cmd("forward", "tcp:%d" % self.AUDIO_PORT, "tcp:%d" % self.AUDIO_PORT),
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _, err = await asyncio.wait_for(proc.communicate(), timeout=3.0)
+            if proc.returncode == 0:
+                self._forwarded = True
+                return True
+            logging.warning("USB audio forward failed: %s", err.decode("utf-8", "replace").strip()[:120])
+            self._forwarded = False
+            return False
+        except Exception as exc:
+            logging.warning("USB audio forward error: %s", exc)
+            self._forwarded = False
+            return False
+
+    def enqueue_pcm(self, chunk):
+        if not chunk:
+            return
+        if self._task is None or self._task.done():
+            self._task = asyncio.create_task(self._sender_loop())
+        while self._queue.qsize() >= self.MAX_QUEUE_CHUNKS:
+            try:
+                self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+        try:
+            self._queue.put_nowait(chunk)
+        except asyncio.QueueFull:
+            pass
+
+    async def close_session(self):
+        async with self._lock:
+            while not self._queue.empty():
+                try:
+                    self._queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+            t = self._task
+            self._task = None
+            self.streaming = False
+            if t and not t.done():
+                t.cancel()
+                await asyncio.gather(t, return_exceptions=True)
+            await self._close_writer()
+
+    async def _close_writer(self):
+        w = self._writer
+        self._writer = None
+        if w is not None:
+            try:
+                w.close()
+                await asyncio.wait_for(w.wait_closed(), timeout=0.5)
+            except Exception:
+                pass
+
+    async def _connect(self):
+        if not await self.ensure_forward():
+            return None, None
+        for _ in range(4):
+            try:
+                reader, writer = await asyncio.wait_for(
+                    asyncio.open_connection("127.0.0.1", self.AUDIO_PORT),
+                    timeout=0.8,
+                )
+                sock = writer.get_extra_info("socket")
+                if sock is not None:
+                    try:
+                        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 32 * 1024)
+                    except Exception:
+                        pass
+                hdr = b"PCM1" + struct.pack(">HBB", self.SAMPLE_RATE, self.CHANNELS, 0)
+                writer.write(hdr)
+                await asyncio.wait_for(writer.drain(), timeout=0.6)
+                await asyncio.sleep(0.03)
+                if reader.at_eof():
+                    writer.close()
+                    await asyncio.sleep(0.1)
+                    continue
+                return reader, writer
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                await asyncio.sleep(0.1)
+        return None, None
+
+    async def _sender_loop(self):
+        try:
+            reader, writer = await self._connect()
+            if writer is None:
+                logging.warning("UsbAudioPusher connect failed")
+                return
+            self._writer = writer
+            self.streaming = True
+            logging.info("UsbAudioPusher connected (port=%d, %dHz, ch=%d)", self.AUDIO_PORT, self.SAMPLE_RATE, self.CHANNELS)
+            while True:
+                try:
+                    chunk = await asyncio.wait_for(self._queue.get(), timeout=1.5)
+                except asyncio.TimeoutError:
+                    break
+                if reader.at_eof():
+                    break
+                writer.write(chunk)
+                await asyncio.wait_for(writer.drain(), timeout=1.0)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logging.info("UsbAudioPusher ended: %s", exc)
+        finally:
+            self.streaming = False
+            await self._close_writer()
+
+
+class AirPlayCastManager:
+    """Hosts UxPlay AirPlay receiver named 'IS01' and ingests JPEG video + PCM audio via local TCP."""
+
+    UXPLAY_BIN = Path(os.environ.get("UXPLAY_BIN", str(SCRIPT_DIR / ".tools" / "UxPlay" / "build" / "uxplay")))
+    AIRPLAY_NAME = "IS01"
+    INGEST_HOST = "127.0.0.1"
+    INGEST_PORT = 18099
+    AUDIO_INGEST_PORT = 18100
+    PRESETS = {
+        "smooth": {"width": 640, "height": 320, "quality": 58, "fps": 30, "label": "30fps"},
+        "crisp": {"width": 960, "height": 480, "quality": 65, "fps": 30, "label": "くっきり"},
+    }
+
+    def __init__(self, usb_pusher=None, usb_audio_pusher=None, is01_mic=None, on_session_start=None):
+        self.usb_pusher = usb_pusher
+        self.usb_audio_pusher = usb_audio_pusher
+        self.is01_mic = is01_mic
+        self.on_session_start = on_session_start
+        self.enabled = True
+        self.auto_fs = True
+        self.preset = "crisp"
+        self.audio_output = "mac"
+        self.audio_active = False
+        self.running = False
+        self.active = False
+        self.session_id = 0
+        self.latest_jpeg = None
+        self.seq = 0
+        self._frame_cond = asyncio.Condition()
+        self.stream_clients = 0
+        self.last_error = ""
+        self.fps_in = 0.0
+        self._fps_win_start = time.monotonic()
+        self._fps_win_count = 0
+        self._server = None
+        self._audio_server = None
+        self._uxplay_proc = None
+        self._sup_task = None
+        self._stop_flag = False
+        self._active_writer = None
+        self._active_audio_writer = None
+        self._lock = asyncio.Lock()
+
+    def touch_client(self):
+        pass
+
+    def status_dict(self):
+        cfg = self.PRESETS.get(self.preset, self.PRESETS["smooth"])
+        return {
+            "enabled": self.enabled,
+            "uxplay_running": (self._uxplay_proc is not None and self._uxplay_proc.returncode is None),
+            "active": self.active,
+            "running": self.running,
+            "session_id": self.session_id,
+            "name": self.AIRPLAY_NAME,
+            "preset": self.preset,
+            "preset_label": cfg["label"],
+            "width": cfg["width"],
+            "height": cfg["height"],
+            "auto_fs": self.auto_fs,
+            "audio_output": self.audio_output,
+            "audio_active": self.audio_active,
+            "seq": self.seq,
+            "fps_in": round(self.fps_in, 1),
+            "clients": self.stream_clients,
+            "usb_available": (self.usb_pusher.is_usb_available() if self.usb_pusher else False),
+            "error": self.last_error,
+        }
+
+    async def start(self):
+        self._stop_flag = False
+        if self._server is None:
+            try:
+                self._server = await asyncio.start_server(
+                    self._handle_ingest,
+                    self.INGEST_HOST,
+                    self.INGEST_PORT,
+                    limit=2 * 1024 * 1024,
+                )
+                logging.info("AirPlay ingest server listening on %s:%d", self.INGEST_HOST, self.INGEST_PORT)
+            except Exception as exc:
+                self.last_error = "ingest_bind_failed: %s" % str(exc)[:100]
+                logging.warning("AirPlay ingest bind failed: %s", exc)
+        if self._audio_server is None:
+            try:
+                self._audio_server = await asyncio.start_server(
+                    self._handle_audio_ingest,
+                    self.INGEST_HOST,
+                    self.AUDIO_INGEST_PORT,
+                    limit=256 * 1024,
+                )
+                logging.info("AirPlay audio ingest server listening on %s:%d", self.INGEST_HOST, self.AUDIO_INGEST_PORT)
+            except Exception as exc:
+                logging.warning("AirPlay audio ingest bind failed: %s", exc)
+        if self._sup_task is None or self._sup_task.done():
+            self._sup_task = asyncio.create_task(self._uxplay_supervisor())
+
+    async def stop(self):
+        self._stop_flag = True
+        t = self._sup_task
+        self._sup_task = None
+        if t and not t.done():
+            t.cancel()
+            await asyncio.gather(t, return_exceptions=True)
+        await self._stop_uxplay_proc()
+        await self.drop_active_session()
+        if self.usb_audio_pusher is not None:
+            await self.usb_audio_pusher.close_session()
+        for attr in ("_server", "_audio_server"):
+            srv = getattr(self, attr, None)
+            setattr(self, attr, None)
+            if srv is not None:
+                srv.close()
+                try:
+                    await asyncio.wait_for(srv.wait_closed(), timeout=1.0)
+                except Exception:
+                    pass
+
+    async def set_enabled(self, on):
+        self.enabled = bool(on)
+        if not self.enabled:
+            await self._stop_uxplay_proc()
+            await self.drop_active_session()
+        else:
+            self.last_error = ""
+            await self._start_uxplay_proc()
+        return self.status_dict()
+
+    async def set_preset(self, preset):
+        if preset not in self.PRESETS:
+            preset = "smooth"
+        changed = (preset != self.preset)
+        self.preset = preset
+        if changed and self.enabled:
+            await self._stop_uxplay_proc()
+            await asyncio.sleep(0.3)
+            await self._start_uxplay_proc()
+        return self.status_dict()
+
+    async def drop_active_session(self):
+        w = self._active_writer
+        self._active_writer = None
+        if w is not None:
+            try:
+                w.close()
+                await asyncio.wait_for(w.wait_closed(), timeout=0.5)
+            except Exception:
+                pass
+        was_active = self.active or self.running
+        self.active = False
+        self.running = False
+        self.fps_in = 0.0
+        async with self._frame_cond:
+            self._frame_cond.notify_all()
+        if was_active and self.usb_pusher is not None:
+            await self.usb_pusher.stop_push(source_mgr=self, send_eof=True)
+
+    async def set_audio_output(self, target):
+        raw = str(target).strip().lower()
+        t = raw if raw in ("is01", "mac", "off") else "is01"
+        changed = (t != self.audio_output)
+        self.audio_output = t
+        if changed:
+            if t != "is01" and self.usb_audio_pusher is not None:
+                await self.usb_audio_pusher.close_session()
+                self.audio_active = False
+            if self.enabled:
+                await self._stop_uxplay_proc()
+                await asyncio.sleep(0.3)
+                await self._start_uxplay_proc()
+        return self.status_dict()
+
+    AUDIO_AFTER_VIDEO_DELAY_SEC = 0.25
+    AUDIO_ONLY_FALLBACK_SEC = 4.5
+    AUDIO_MAX_WAIT_SEC = 6.5
+
+    def _should_open_audio_gate(self, audio_started_at, now):
+        if self.audio_output != "is01" or not self.auto_fs or self.usb_pusher is None:
+            return True, "immediate"
+        if self.stream_clients > 0:
+            return True, "wifi_stream"
+        elapsed = max(0.0, now - audio_started_at)
+        if not self.usb_pusher.is_usb_available():
+            limit = self.AUDIO_MAX_WAIT_SEC if (self.active or self.running) else self.AUDIO_ONLY_FALLBACK_SEC
+            if elapsed >= limit:
+                return True, "timeout"
+            return False, ""
+        ready_at = getattr(self.usb_pusher, "cast_video_ready_at", 0.0)
+        if (
+            self.usb_pusher.active_mode == "cast"
+            and ready_at > 0.0
+            and (now - ready_at) >= self.AUDIO_AFTER_VIDEO_DELAY_SEC
+        ):
+            return True, "video_ready"
+        if (not self.active and not self.running) and elapsed >= self.AUDIO_ONLY_FALLBACK_SEC:
+            return True, "audio_only_timeout"
+        if elapsed >= self.AUDIO_MAX_WAIT_SEC:
+            return True, "max_wait_timeout"
+        return False, ""
+
+    async def _handle_audio_ingest(self, reader, writer):
+        logging.info("AirPlay audio ingest client connected")
+        started_audio = False
+        audio_started_at = 0.0
+        audio_gate_open = False
+        try:
+            while not self._stop_flag:
+                try:
+                    if started_audio:
+                        chunk = await asyncio.wait_for(reader.read(4096), timeout=2.0)
+                    else:
+                        chunk = await reader.read(4096)
+                except asyncio.TimeoutError:
+                    if started_audio:
+                        logging.info("AirPlay audio paused (keeping TCP open)")
+                        started_audio = False
+                        audio_started_at = 0.0
+                        audio_gate_open = False
+                        self.audio_active = False
+                        if self.usb_audio_pusher is not None:
+                            await self.usb_audio_pusher.close_session()
+                    continue
+                if not chunk:
+                    break
+                if not started_audio:
+                    started_audio = True
+                    audio_started_at = time.monotonic()
+                    audio_gate_open = False
+                    prev_w = self._active_audio_writer
+                    if prev_w is not None and prev_w is not writer:
+                        try:
+                            prev_w.close()
+                        except Exception:
+                            pass
+                    self._active_audio_writer = writer
+                    self.audio_active = True
+                    logging.info("AirPlay audio session started (output=%s)", self.audio_output)
+                if self.audio_output == "is01" and self.usb_audio_pusher is not None:
+                    if not audio_gate_open:
+                        now = time.monotonic()
+                        opened, reason = self._should_open_audio_gate(audio_started_at, now)
+                        if opened:
+                            audio_gate_open = True
+                            logging.info(
+                                "AirPlay audio gate opened (reason=%s, wait=%.2fs)",
+                                reason,
+                                max(0.0, now - audio_started_at),
+                            )
+                    if audio_gate_open:
+                        self.usb_audio_pusher.enqueue_pcm(chunk)
+                        if self.is01_mic is not None:
+                            self.is01_mic._mute_until = max(self.is01_mic._mute_until, time.monotonic() + 1.0)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logging.info("AirPlay audio ingest err: %s", exc)
+        finally:
+            try:
+                writer.close()
+                await asyncio.wait_for(writer.wait_closed(), timeout=0.5)
+            except Exception:
+                pass
+            if self._active_audio_writer is writer:
+                self._active_audio_writer = None
+                self.audio_active = False
+                if started_audio:
+                    logging.info("AirPlay audio session ended")
+                if self.usb_audio_pusher is not None:
+                    await self.usb_audio_pusher.close_session()
+
+    async def _start_uxplay_proc(self):
+        async with self._lock:
+            if not self.enabled or self._stop_flag:
+                return
+            if self._uxplay_proc is not None and self._uxplay_proc.returncode is None:
+                return
+            if not self.UXPLAY_BIN.is_file():
+                self.last_error = "uxplay が見つかりません"
+                return
+            cfg = self.PRESETS.get(self.preset, self.PRESETS["smooth"])
+            pipeline = (
+                "queue ! videoscale add-borders=true "
+                "! video/x-raw,width=%d,height=%d,pixel-aspect-ratio=1/1 "
+                "! videoconvert ! jpegenc quality=%d "
+                "! tcpclientsink host=%s port=%d"
+            ) % (cfg["width"], cfg["height"], cfg["quality"], self.INGEST_HOST, self.INGEST_PORT)
+            if self.audio_output == "is01":
+                audio_sink = (
+                    "audioconvert ! audioresample "
+                    "! audio/x-raw,format=S16LE,rate=24000,channels=1 "
+                    "! tcpclientsink host=%s port=%d"
+                ) % (self.INGEST_HOST, self.AUDIO_INGEST_PORT)
+            elif self.audio_output == "off":
+                audio_sink = "fakesink"
+            else:
+                audio_sink = "osxaudiosink"
+            args = [
+                str(self.UXPLAY_BIN),
+                "-n", self.AIRPLAY_NAME,
+                "-nh",
+                "-hls", "2",
+                "-custom", "AVC:480,480; HEVC:0; VP9:0; AV1:0",
+                "-lang", "ja:en",
+                "-s", "1280x720@30",
+                "-fps", str(cfg["fps"]),
+                "-vsync", "no",
+                "-nc", "no",
+                "-nohold",
+                "-avdec",
+                "-vs", pipeline,
+                "-as", audio_sink,
+            ]
+            env = os.environ.copy()
+            env["GST_PLUGIN_PATH"] = os.environ.get("GST_PLUGIN_PATH", "/opt/homebrew/lib/gstreamer-1.0")
+            env["PATH"] = "/opt/homebrew/bin:" + env.get("PATH", "/usr/bin:/bin")
+            env.setdefault("LANG", "ja_JP.UTF-8")
+            env.setdefault("LANGUAGE", "ja:en")
+            env["UXPLAY_HLS_SINGLE_STREAM"] = "1"
+            env["UXPLAY_HLS_YT_DISCONTINUITY"] = "1"
+            env["GST_PLUGIN_FEATURE_RANK"] = "vtdec_hw:NONE,vtdec:NONE"
+            if self.audio_output == "is01":
+                env["UXPLAY_HLS_AUDIO_SINK"] = (
+                    "queue ! audioconvert ! audioresample "
+                    "! audio/x-raw,format=S16LE,rate=24000,channels=1 "
+                    "! tcpclientsink host=%s port=%d sync=true async=false qos=false"
+                ) % (self.INGEST_HOST, self.AUDIO_INGEST_PORT)
+            elif self.audio_output == "off":
+                env["UXPLAY_HLS_AUDIO_SINK"] = "queue ! fakesink sync=true async=false qos=false"
+            else:
+                env["UXPLAY_HLS_AUDIO_SINK"] = "queue ! audioconvert ! audioresample ! osxaudiosink sync=true async=false"
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *args,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.STDOUT,
+                    env=env,
+                )
+                self._uxplay_proc = proc
+                self.last_error = ""
+                logging.info("UxPlay started (pid=%d, name=%s, preset=%s, audio=%s)", proc.pid, self.AIRPLAY_NAME, self.preset, self.audio_output)
+                asyncio.create_task(self._drain_uxplay_log(proc))
+            except Exception as exc:
+                self.last_error = "uxplay_start_failed: %s" % str(exc)[:100]
+                logging.warning("UxPlay start error: %s", exc)
+
+    async def _drain_uxplay_log(self, proc):
+        try:
+            while proc.stdout and not proc.stdout.at_eof():
+                line = await proc.stdout.readline()
+                if not line:
+                    break
+                txt = line.decode("utf-8", "replace").strip()
+                if not txt:
+                    continue
+                if txt.startswith("objc[") or "GLib-GIRepository" in txt or "pygobject initialization failed" in txt:
+                    continue
+                low = txt.lower()
+                if any(k in low for k in ("error", "fail", "started", "register", "mirror", "video", "audio", "connect", "disconnect")):
+                    logging.info("UxPlay: %s", txt[:180])
+                    if "gst_parse_launch failed" in low or "no element" in low:
+                        self.last_error = txt[:100]
+        except Exception:
+            pass
+
+    async def _stop_uxplay_proc(self):
+        async with self._lock:
+            p = self._uxplay_proc
+            self._uxplay_proc = None
+            if p is not None and p.returncode is None:
+                try:
+                    p.terminate()
+                except Exception:
+                    pass
+                try:
+                    await asyncio.wait_for(p.wait(), timeout=2.0)
+                except Exception:
+                    try:
+                        p.kill()
+                    except Exception:
+                        pass
+                    try:
+                        await asyncio.wait_for(p.wait(), timeout=1.0)
+                    except Exception:
+                        pass
+
+    async def _uxplay_supervisor(self):
+        while not self._stop_flag:
+            if self.enabled:
+                if self._uxplay_proc is None or self._uxplay_proc.returncode is not None:
+                    await self._start_uxplay_proc()
+            await asyncio.sleep(5.0)
+
+    async def _handle_ingest(self, reader, writer):
+        logging.info("AirPlay ingest client connected")
+        buf = bytearray()
+        started_session = False
+        self._fps_win_start = time.monotonic()
+        self._fps_win_count = 0
+        try:
+            while not self._stop_flag:
+                chunk = await reader.read(65536)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                # Guard against unbounded growth on malformed stream
+                if len(buf) > 4 * 1024 * 1024:
+                    del buf[:-512 * 1024]
+
+                # Extract complete JPEG frames (SOI 0xFFD8 ... EOI 0xFFD9)
+                while True:
+                    soi = buf.find(b"\xff\xd8")
+                    if soi < 0:
+                        if len(buf) > 2:
+                            del buf[:-2]
+                        break
+                    if soi > 0:
+                        del buf[:soi]
+                    eoi = buf.find(b"\xff\xd9", 2)
+                    if eoi < 0:
+                        break
+                    jpg = bytes(buf[:eoi + 2])
+                    del buf[:eoi + 2]
+                    if len(jpg) < 512:
+                        continue
+                    if not started_session:
+                        started_session = True
+                        prev_writer = self._active_writer
+                        if prev_writer is not None and prev_writer is not writer:
+                            try:
+                                prev_writer.close()
+                            except Exception:
+                                pass
+                        self._active_writer = writer
+                        self.session_id += 1
+                        self.active = True
+                        self.running = True
+                        logging.info("AirPlay cast session #%d started (%d bytes)", self.session_id, len(jpg))
+                        if self.on_session_start is not None:
+                            try:
+                                asyncio.create_task(self.on_session_start())
+                            except Exception:
+                                pass
+                    now = time.monotonic()
+                    self._fps_win_count += 1
+                    dt = now - self._fps_win_start
+                    if dt >= 1.0:
+                        self.fps_in = self._fps_win_count / dt
+                        self._fps_win_start = now
+                        self._fps_win_count = 0
+                    async with self._frame_cond:
+                        self.latest_jpeg = jpg
+                        self.seq += 1
+                        self._frame_cond.notify_all()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logging.info("AirPlay ingest error: %s", exc)
+        finally:
+            try:
+                writer.close()
+                await asyncio.wait_for(writer.wait_closed(), timeout=0.5)
+            except Exception:
+                pass
+            if self._active_writer is writer:
+                self._active_writer = None
+                self.active = False
+                self.running = False
+                self.fps_in = 0.0
+                async with self._frame_cond:
+                    self._frame_cond.notify_all()
+                if started_session:
+                    logging.info("AirPlay cast session #%d ended", self.session_id)
+                if self.usb_pusher is not None:
+                    await self.usb_pusher.stop_push(source_mgr=self, send_eof=True)
+
+    async def wait_frame(self, after_seq=0, timeout_sec=0.8):
+        async with self._frame_cond:
+            if self.latest_jpeg is None or (after_seq > 0 and self.seq == after_seq):
+                try:
+                    await asyncio.wait_for(
+                        self._frame_cond.wait_for(lambda: (not self.running) or (self.latest_jpeg is not None and self.seq != after_seq)),
+                        timeout=timeout_sec,
+                    )
+                except asyncio.TimeoutError:
+                    pass
+            return self.latest_jpeg, self.seq
+
+    async def stream_response(self, req):
+        resp = web.StreamResponse(
+            status=200,
+            headers={
+                "Content-Type": "application/octet-stream",
+                "Cache-Control": "no-store",
+                "Pragma": "no-cache",
+            },
+        )
+        await resp.prepare(req)
+        self.stream_clients += 1
+        last_seq = 0
+        warmup_resends = 3
+        keepalive = b"\x00\x00\x00\x00"
+        try:
+            while self.running:
+                jpg = None
+                cur_seq = last_seq
+                wait_sec = 0.25 if warmup_resends > 0 else 1.0
+                async with self._frame_cond:
+                    if self.seq == last_seq:
+                        try:
+                            await asyncio.wait_for(
+                                self._frame_cond.wait_for(lambda: (not self.running) or self.seq != last_seq),
+                                timeout=wait_sec,
+                            )
+                        except asyncio.TimeoutError:
+                            pass
+                    if not self.running:
+                        break
+                    if self.seq != last_seq and self.latest_jpeg is not None:
+                        jpg = self.latest_jpeg
+                        cur_seq = self.seq
+                    elif warmup_resends > 0 and self.latest_jpeg is not None:
+                        jpg = self.latest_jpeg
+                        warmup_resends -= 1
+                if jpg is None:
+                    await resp.write(keepalive)
+                    continue
+                last_seq = cur_seq
+                await resp.write(struct.pack(">I", len(jpg)) + jpg)
+            await resp.write(b"\xff\xff\xff\xff")
+        except (ConnectionResetError, asyncio.CancelledError, aiohttp.ClientConnectionError):
+            pass
+        except Exception as exc:
+            logging.info("AirPlay stream ended: %s", exc)
+        finally:
+            self.stream_clients = max(0, self.stream_clients - 1)
         return resp
 
 
@@ -2570,7 +3485,7 @@ body.native .mon-disp-row { padding: 4px 5px; font-size: 10px; margin-bottom: 3p
               </tr>
             </table>
             <div class="m-avatar-wrap">
-              <img id="avatarImg" src="/assets/avatar_idle.jpg" class="m-avatar" alt="Avatar">
+              <img id="murasakiImg" src="/assets/murasaki_idle.jpg" class="m-avatar" alt="Murasaki">
             </div>
             <div class="m-name">Muse</div>
             <div id="museTranscript" class="m-sub">Hey Muse で呼びかけ待ち</div>
@@ -2768,11 +3683,12 @@ body.native .mon-disp-row { padding: 4px 5px; font-size: 10px; margin-bottom: 3p
           <a href="javascript:void(0)" onclick="monTogglePower()" id="monPowerBtn" class="btn btn-acc" style="display:block; padding:4px 6px; font-size:11px; white-space:nowrap;">開始</a>
         </td>
         <td style="font-size:12px; font-weight:bold; white-space:nowrap; overflow:hidden;" id="monStatusText">拡張モニター停止中</td>
-        <td align="right" width="290" style="white-space:nowrap;">
+        <td align="right" width="340" style="white-space:nowrap;">
           <a href="javascript:void(0)" onclick="monSetPreset('crisp')" id="mp-crisp" class="btn btn-acc" style="padding:3px 6px; font-size:11px;">くっきり</a>
           <a href="javascript:void(0)" onclick="monSetPreset('smooth')" id="mp-smooth" class="btn" style="padding:3px 6px; font-size:11px;">なめらか</a>
+          <a href="javascript:void(0)" onclick="monSetPreset('turbo')" id="mp-turbo" class="btn" style="padding:3px 6px; font-size:11px;">30fps</a>
           <a href="javascript:void(0)" onclick="enterMonFullscreen()" id="monFsBtn" class="btn" style="padding:3px 6px; font-size:11px;">全画面</a>
-          <a href="javascript:void(0)" onclick="monLoadDisplays()" class="btn" style="padding:3px 6px; font-size:11px;">再検出</a>
+          <a href="javascript:void(0)" onclick="monLoadDisplays(true)" class="btn" style="padding:3px 6px; font-size:11px;">再検出</a>
         </td>
       </tr>
     </table>
@@ -2794,12 +3710,27 @@ body.native .mon-disp-row { padding: 4px 5px; font-size: 10px; margin-bottom: 3p
           <div id="monDisplayList" class="muted">読み込み中...</div>
         </div>
         <div class="card" style="padding:6px 7px; margin-bottom:0;">
-          <div class="card-title">操作</div>
-          <div class="muted" style="line-height:14px;">
-            映像タップ / f: 全画面<br>
-            BACK / タップ: 解除<br>
-            ※ワンセグとは排他動作
-          </div>
+          <div class="card-title">AirPlayキャスト (IS01)</div>
+          <div id="castStatusLine" class="muted" style="margin-bottom:4px;">状態: 初期化中...</div>
+          <table width="100%" cellspacing="0" cellpadding="0" style="margin-bottom:3px;">
+            <tr>
+              <td width="50%" style="padding-right:2px; padding-bottom:2px;">
+                <a href="javascript:void(0)" onclick="castToggleEnabled()" id="castToggleBtn" class="btn btn-on" style="display:block; padding:3px 2px; font-size:9px; white-space:nowrap;">待機: ON</a>
+              </td>
+              <td width="50%" style="padding-bottom:2px;">
+                <a href="javascript:void(0)" onclick="enterCastFullscreen()" id="castFsBtn" class="btn" style="display:block; padding:3px 2px; font-size:9px; white-space:nowrap;">全画面</a>
+              </td>
+            </tr>
+            <tr>
+              <td width="50%" style="padding-right:2px;">
+                <a href="javascript:void(0)" onclick="castTogglePreset()" id="castPresetBtn" class="btn btn-on" style="display:block; padding:3px 2px; font-size:9px; white-space:nowrap;">画質: くっきり</a>
+              </td>
+              <td width="50%">
+                <a href="javascript:void(0)" onclick="castToggleAudioOut()" id="castAudioBtn" class="btn btn-on" style="display:block; padding:3px 2px; font-size:9px; white-space:nowrap;">音: Mac</a>
+              </td>
+            </tr>
+          </table>
+          <div id="usbModeLine" class="muted" style="font-size:9px; line-height:12px;">転送: 確認中 / f:全画面</div>
         </div>
       </td>
     </tr>
@@ -2844,6 +3775,15 @@ var monFrameSeq = 0;
 var monImgLoader = null;
 var monTrimCount = 0;
 var monDisplays = [];
+var curCastEnabled = true;
+var curCastActive = false;
+var curCastSessionId = 0;
+var castFullscreen = false;
+var castDismissedSession = 0;
+var castBusy = false;
+var curUsbAvailable = false;
+var curCastAudioOut = 'mac';
+var curCastPreset = 'crisp';
 
 var CHANNELS = [
   [27, "NHK"], [26, "Eテレ"], [25, "日テレ"], [24, "テレ朝"],
@@ -2926,6 +3866,7 @@ function tvAutoStopForMuse() {
 function showTab(name) {
   if (tvFullscreen) exitTvFullscreen();
   if (monFullscreen) exitMonFullscreen();
+  if (castFullscreen) exitCastFullscreen(true);
   curTab = name;
   var names = ['muse', 'tv', 'sys', 'mon'];
   var i, n;
@@ -2965,12 +3906,12 @@ function barClass(pct, isRemaining) {
 }
 
 function renderMuseAvatar(state) {
-  var img = document.getElementById('avatarImg');
-  var src = '/assets/avatar_idle.jpg';
+  var img = document.getElementById('murasakiImg');
+  var src = '/assets/murasaki_idle.jpg';
   if (state === 'thinking' || state === 'transcribing' || state === 'recording') {
-    src = '/assets/avatar_working.jpg';
+    src = '/assets/murasaki_working.jpg';
   } else if (state === 'speaking') {
-    src = '/assets/avatar_speaking.jpg';
+    src = '/assets/murasaki_speaking.jpg';
   }
   if (img.getAttribute('src') !== src) {
     img.setAttribute('src', src);
@@ -3193,6 +4134,16 @@ function renderState(d) {
   // Extended monitor status
   if (d.monitor) {
     renderMonStatus(d.monitor);
+  }
+
+  // USB transport status
+  if (d.usb) {
+    curUsbAvailable = !!d.usb.available;
+  }
+
+  // AirPlay cast status
+  if (d.cast) {
+    renderCastStatus(d.cast);
   }
 }
 
@@ -3762,8 +4713,9 @@ function renderMonDisplayList() {
   box.innerHTML = html;
 }
 
-function monLoadDisplays() {
-  xhrGet('/api/monitor/displays', function(err, d) {
+function monLoadDisplays(force) {
+  var q = force ? '?refresh=1' : '';
+  xhrGet('/api/monitor/displays' + q, function(err, d) {
     var box = document.getElementById('monDisplayList');
     if (err || !d || !d.ok) {
       if (box) box.innerHTML = '<div class="muted">' + esc((d && d.error) || '取得エラー') + '</div>';
@@ -3786,11 +4738,15 @@ function monSelectDisplay(uuid) {
 }
 
 function monSetPreset(preset) {
-  curMonPreset = (preset === 'smooth') ? 'smooth' : 'crisp';
+  if (preset === 'turbo') curMonPreset = 'turbo';
+  else if (preset === 'smooth') curMonPreset = 'smooth';
+  else curMonPreset = 'crisp';
   var pc = document.getElementById('mp-crisp');
   var ps = document.getElementById('mp-smooth');
+  var pt = document.getElementById('mp-turbo');
   if (pc) pc.className = (curMonPreset === 'crisp') ? 'btn btn-acc' : 'btn';
   if (ps) ps.className = (curMonPreset === 'smooth') ? 'btn btn-acc' : 'btn';
+  if (pt) pt.className = (curMonPreset === 'turbo') ? 'btn btn-acc' : 'btn';
   if (curMonRunning) {
     monStartWith(curMonUuid, curMonPreset);
   }
@@ -3867,10 +4823,136 @@ function renderMonStatus(st) {
   }
   var pc = document.getElementById('mp-crisp');
   var ps = document.getElementById('mp-smooth');
+  var pt = document.getElementById('mp-turbo');
   if (pc) pc.className = (curMonPreset === 'crisp') ? 'btn btn-acc' : 'btn';
   if (ps) ps.className = (curMonPreset === 'smooth') ? 'btn btn-acc' : 'btn';
+  if (pt) pt.className = (curMonPreset === 'turbo') ? 'btn btn-acc' : 'btn';
   renderMonDisplayList();
   monUpdatePreviewState();
+}
+
+function renderCastStatus(c) {
+  if (!c) return;
+  curCastEnabled = !!c.enabled;
+  curCastActive = !!c.active;
+  if (c.session_id) curCastSessionId = c.session_id;
+  if (c.usb_available !== undefined) curUsbAvailable = !!c.usb_available;
+
+  var sl = document.getElementById('castStatusLine');
+  if (sl) {
+    if (curCastActive) {
+      sl.innerHTML = '<span style="color:#6ee7b7;font-weight:bold;">受信中</span> ' + esc(c.fps_in || 0) + 'fps';
+    } else if (curCastEnabled && c.uxplay_running) {
+      sl.innerHTML = '待機中（iPhoneでIS01選択）';
+    } else if (curCastEnabled && c.error) {
+      sl.innerHTML = 'エラー: ' + esc(c.error);
+    } else if (curCastEnabled) {
+      sl.innerHTML = '起動中...';
+    } else {
+      sl.innerHTML = '待機OFF';
+    }
+  }
+  var tb = document.getElementById('castToggleBtn');
+  if (tb) {
+    tb.innerHTML = curCastEnabled ? '待機: ON' : '待機: OFF';
+    tb.className = curCastEnabled ? 'btn btn-on' : 'btn';
+  }
+  if (c.preset) curCastPreset = c.preset;
+  var pb = document.getElementById('castPresetBtn');
+  if (pb) {
+    pb.innerHTML = (curCastPreset === 'crisp') ? '画質: くっきり' : '画質: 30fps';
+    pb.className = (curCastPreset === 'crisp') ? 'btn btn-on' : 'btn';
+  }
+  if (c.audio_output) curCastAudioOut = c.audio_output;
+  var ab = document.getElementById('castAudioBtn');
+  if (ab) {
+    ab.innerHTML = (curCastAudioOut === 'is01') ? '音: IS01' : ((curCastAudioOut === 'off') ? '音: OFF' : '音: Mac');
+    ab.className = (curCastAudioOut === 'off') ? 'btn' : 'btn btn-on';
+  }
+  var fb = document.getElementById('castFsBtn');
+  if (fb) {
+    fb.className = curCastActive ? 'btn btn-acc' : 'btn';
+  }
+  var ul = document.getElementById('usbModeLine');
+  if (ul) {
+    ul.innerHTML = '転送: ' + (curUsbAvailable ? '<span style="color:#6ee7b7;">USB高速</span>' : 'Wi-Fi') + ' / f:全画面';
+  }
+
+  // Auto enter/exit fullscreen on AirPlay cast start/end (native app only)
+  if (window.IS01App && window.IS01App.startNativeStreamFullscreen) {
+    if (curCastActive && c.auto_fs !== false && !castFullscreen && curCastSessionId !== castDismissedSession) {
+      enterCastFullscreen();
+    } else if (!curCastActive && castFullscreen) {
+      exitCastFullscreen(false);
+    }
+  }
+}
+
+function castToggleEnabled() {
+  if (castBusy) return;
+  castBusy = true;
+  var next = curCastEnabled ? '0' : '1';
+  xhrPost('/api/cast/toggle', 'on=' + next, function(err, d) {
+    castBusy = false;
+    if (!err && d) renderCastStatus(d);
+    else loadState();
+  });
+}
+
+function castTogglePreset() {
+  if (castBusy) return;
+  castBusy = true;
+  var next = (curCastPreset === 'crisp') ? 'smooth' : 'crisp';
+  xhrPost('/api/cast/preset', 'preset=' + next, function(err, d) {
+    castBusy = false;
+    if (!err && d) renderCastStatus(d);
+    else loadState();
+  });
+}
+
+function castToggleAudioOut() {
+  if (castBusy) return;
+  castBusy = true;
+  var next = (curCastAudioOut === 'mac') ? 'is01' : ((curCastAudioOut === 'is01') ? 'off' : 'mac');
+  xhrPost('/api/cast/audio_output', 'target=' + next, function(err, d) {
+    castBusy = false;
+    if (!err && d) renderCastStatus(d);
+    else loadState();
+  });
+}
+
+function enterCastFullscreen() {
+  if (castFullscreen) return;
+  if (!curCastActive) return;
+  if (tvFullscreen) exitTvFullscreen();
+  if (monFullscreen) exitMonFullscreen();
+  castFullscreen = true;
+  castDismissedSession = 0;
+  if (window.IS01App && window.IS01App.startNativeStreamFullscreen) {
+    xhrPost('/api/cast/attach', '', function(err, d) {
+      if (!castFullscreen) return;
+      var url = window.location.protocol + '//' + window.location.host + '/api/cast/stream';
+      if (!err && d && d.url) {
+        if (d.url.indexOf('usb://') === 0) url = d.url;
+        else url = window.location.protocol + '//' + window.location.host + d.url;
+      }
+      try { window.IS01App.startNativeStreamFullscreen(url, 'cast'); } catch (e) {}
+    });
+    return;
+  }
+  window.open('/api/cast/frame.jpg?t=' + (new Date().getTime()), '_blank');
+}
+
+function exitCastFullscreen(userDismiss) {
+  if (!castFullscreen) return;
+  castFullscreen = false;
+  if (userDismiss && curCastActive && curCastSessionId) {
+    castDismissedSession = curCastSessionId;
+  }
+  if (window.IS01App && window.IS01App.stopNativeStreamFullscreen) {
+    try { window.IS01App.stopNativeStreamFullscreen(); } catch (e) {}
+  }
+  xhrPost('/api/usb/detach', '', function() {});
 }
 
 function enterMonFullscreen() {
@@ -3879,8 +4961,15 @@ function enterMonFullscreen() {
   monFullscreen = true;
   monStopPreviewLoop();
   if (window.IS01App && window.IS01App.startNativeStreamFullscreen) {
-    var streamUrl = window.location.protocol + '//' + window.location.host + '/api/monitor/stream';
-    try { window.IS01App.startNativeStreamFullscreen(streamUrl, 'monitor'); } catch (e) {}
+    xhrPost('/api/monitor/attach', '', function(err, d) {
+      if (!monFullscreen) return;
+      var url = window.location.protocol + '//' + window.location.host + '/api/monitor/stream';
+      if (!err && d && d.url) {
+        if (d.url.indexOf('usb://') === 0) url = d.url;
+        else url = window.location.protocol + '//' + window.location.host + d.url;
+      }
+      try { window.IS01App.startNativeStreamFullscreen(url, 'monitor'); } catch (e) {}
+    });
     return;
   }
   // Fallback for plain browser
@@ -3893,13 +4982,15 @@ function exitMonFullscreen() {
   if (window.IS01App && window.IS01App.stopNativeStreamFullscreen) {
     try { window.IS01App.stopNativeStreamFullscreen(); } catch (e) {}
   }
+  xhrPost('/api/usb/detach', '', function() {});
   if (curTab === 'mon' && curMonRunning) {
     monRequestNextFrame();
   }
 }
 
 function enterCurrentFullscreen() {
-  if (curTab === 'tv') enterTvFullscreen();
+  if (curCastActive) enterCastFullscreen();
+  else if (curTab === 'tv') enterTvFullscreen();
   else if (curTab === 'mon') enterMonFullscreen();
 }
 
@@ -3919,6 +5010,13 @@ document.onkeydown = function(e) {
   if (monFullscreen) {
     if (kc === 27 || kc === 13 || kc === 32 || kc === 70) {
       exitMonFullscreen();
+      return false;
+    }
+    return true;
+  }
+  if (castFullscreen) {
+    if (kc === 27 || kc === 13 || kc === 32 || kc === 70) {
+      exitCastFullscreen(true);
       return false;
     }
     return true;
@@ -3958,7 +5056,7 @@ document.onkeydown = function(e) {
   var stateTickCount = 0;
   setInterval(function() {
     stateTickCount++;
-    if ((tvFullscreen || monFullscreen) && (stateTickCount % 5 !== 0)) {
+    if ((tvFullscreen || monFullscreen || castFullscreen) && (stateTickCount % 3 !== 0)) {
       return;
     }
     loadState();
@@ -4000,26 +5098,49 @@ def create_app():
     is01_mic = IS01MicVoiceBridge(muse, audio_hub)
     hub = DataHub(muse)
     tv_mgr = TvProcessManager()
-    mon_mgr = MonitorManager()
+    usb_pusher = UsbStreamPusher()
+    usb_audio_pusher = UsbAudioPusher()
+    mon_mgr = MonitorManager(usb_pusher=usb_pusher)
+
+    async def on_cast_session_start():
+        await asyncio.gather(
+            tv_mgr.stop(),
+            mon_mgr.stop(),
+            return_exceptions=True,
+        )
+
+    cast_mgr = AirPlayCastManager(
+        usb_pusher=usb_pusher,
+        usb_audio_pusher=usb_audio_pusher,
+        is01_mic=is01_mic,
+        on_session_start=on_cast_session_start,
+    )
     app = web.Application()
     app["audio_hub"] = audio_hub
     app["muse"] = muse
     app["is01_mic"] = is01_mic
     app["hub"] = hub
     app["tv_mgr"] = tv_mgr
+    app["usb_pusher"] = usb_pusher
+    app["usb_audio_pusher"] = usb_audio_pusher
     app["mon_mgr"] = mon_mgr
+    app["cast_mgr"] = cast_mgr
 
     async def on_startup(_app):
         muse.start()
         tv_mgr.start_watchdog()
         mon_mgr.start_watchdog()
+        await usb_pusher.check_adb_connected(force=True)
+        await cast_mgr.start()
         hub.prefetch_muse_usage()
         await is01_mic.set_enabled(True)
 
     async def on_cleanup(_app):
         await is01_mic.set_enabled(False)
+        await cast_mgr.stop()
         await mon_mgr.stop_watchdog()
         await mon_mgr.stop()
+        await usb_pusher.stop_push(send_eof=False)
         await tv_mgr.stop_watchdog()
         await tv_mgr.stop()
         await muse.stop()
@@ -4050,7 +5171,7 @@ def create_app():
                 ('width="102"', 'width="66"'),
                 ('width="112"', 'width="74"'),
                 ('width="114"', 'width="76"'),
-                ('width="290" style="white-space:nowrap;"', 'width="196" style="white-space:nowrap;"'),
+                ('width="340" style="white-space:nowrap;"', 'width="232" style="white-space:nowrap;"'),
                 ('width="560" height="280"', 'width="416" height="208"'),
                 ('width="118"', 'width="80"'),
                 ('width="138"', 'width="92"'),
@@ -4085,7 +5206,7 @@ def create_app():
 
     async def asset(req):
         name = req.match_info["name"]
-        if not re.fullmatch(r'avatar_(idle|working|speaking)\.jpg', name):
+        if not re.fullmatch(r'murasaki_(idle|working|speaking)\.jpg', name):
             raise web.HTTPNotFound()
         path = ASSETS_DIR / name
         if not path.is_file():
@@ -4095,11 +5216,12 @@ def create_app():
     async def api_state(_req):
         tv_mgr.touch_client()
         now = datetime.datetime.now(JST)
-        wx, cal, usage, tv = await asyncio.gather(
+        wx, cal, usage, tv, usb_ok = await asyncio.gather(
             hub.get_weather(),
             hub.get_calendar(),
             hub.get_usage(),
             hub.get_tv_status(),
+            usb_pusher.check_adb_connected(),
         )
         m_dict = muse.to_dict()
         if is01_mic.enabled and not muse.local_busy_state:
@@ -4121,6 +5243,8 @@ def create_app():
             "muse": m_dict,
             "tv": tv,
             "monitor": mon_mgr.status_dict(),
+            "cast": cast_mgr.status_dict(),
+            "usb": {"available": usb_ok, "prefer_usb": usb_pusher.prefer_usb, "pushing": usb_pusher.pushing},
         })
 
     async def api_muse_cmd(req):
@@ -4178,6 +5302,8 @@ def create_app():
 
     async def api_tv_start(req):
         await mon_mgr.stop()
+        if cast_mgr.active:
+            await cast_mgr.drop_active_session()
         tv_mgr.touch_client()
         raw = await req.text()
         data = parse_form_or_json(raw)
@@ -4279,19 +5405,94 @@ def create_app():
     app.router.add_post("/api/is01audio/test", api_is01audio_test)
     app.router.add_post("/api/is01mic/toggle", api_is01mic_toggle)
     app.router.add_post("/api/is01mic/gain", api_is01mic_gain)
-    async def api_monitor_displays(_req):
-        return web.json_response(await mon_mgr.list_displays())
+    async def api_monitor_displays(req):
+        force = req.query.get("refresh") == "1"
+        return web.json_response(await mon_mgr.list_displays(force=force))
 
     async def api_monitor_start(req):
         await tv_mgr.stop()
+        if cast_mgr.active:
+            await cast_mgr.drop_active_session()
         raw = await req.text()
         data = parse_form_or_json(raw)
         uuid = str(data.get("uuid") or req.query.get("uuid") or "").strip() or None
         preset = str(data.get("preset") or req.query.get("preset") or "crisp").strip().lower()
         return web.json_response(await mon_mgr.start(uuid=uuid, preset=preset))
 
+    async def api_monitor_attach(_req):
+        if not mon_mgr.running:
+            return web.json_response({"ok": False, "error": "monitor stopped"}, status=503)
+        if await usb_pusher.start_push(mon_mgr, mode_name="monitor", send_eof_on_stop=False):
+            return web.json_response({"ok": True, "transport": "usb", "url": "usb://%d" % usb_pusher.USB_PORT})
+        return web.json_response({"ok": True, "transport": "http", "url": "/api/monitor/stream"})
+
     async def api_monitor_stop(_req):
         return web.json_response(await mon_mgr.stop())
+
+    async def api_cast_status(_req):
+        await usb_pusher.check_adb_connected()
+        return web.json_response(cast_mgr.status_dict())
+
+    async def api_cast_toggle(req):
+        raw = await req.text()
+        data = parse_form_or_json(raw)
+        on_raw = str(data.get("on") if "on" in data else req.query.get("on", "")).strip().lower()
+        if on_raw in ("1", "true", "on", "yes"):
+            next_on = True
+        elif on_raw in ("0", "false", "off", "no"):
+            next_on = False
+        else:
+            next_on = not cast_mgr.enabled
+        return web.json_response(await cast_mgr.set_enabled(next_on))
+
+    async def api_cast_preset(req):
+        raw = await req.text()
+        data = parse_form_or_json(raw)
+        preset = str(data.get("preset") or req.query.get("preset") or "smooth").strip().lower()
+        return web.json_response(await cast_mgr.set_preset(preset))
+
+    async def api_cast_audio_output(req):
+        raw = await req.text()
+        data = parse_form_or_json(raw)
+        tgt = str(data.get("target") or req.query.get("target") or "").strip().lower()
+        if tgt not in ("is01", "mac", "off"):
+            if cast_mgr.audio_output == "mac":
+                tgt = "is01"
+            elif cast_mgr.audio_output == "is01":
+                tgt = "off"
+            else:
+                tgt = "mac"
+        return web.json_response(await cast_mgr.set_audio_output(tgt))
+
+    async def api_cast_attach(_req):
+        if not cast_mgr.running:
+            return web.json_response({"ok": False, "error": "cast not active"}, status=503)
+        if await usb_pusher.start_push(cast_mgr, mode_name="cast", send_eof_on_stop=True):
+            return web.json_response({"ok": True, "transport": "usb", "url": "usb://%d" % usb_pusher.USB_PORT})
+        return web.json_response({"ok": True, "transport": "http", "url": "/api/cast/stream"})
+
+    async def api_cast_frame(req):
+        if not cast_mgr.running:
+            return web.Response(status=503, text="cast inactive")
+        after = req.query.get("after", "").strip()
+        after_seq = int(after) if after.isdigit() else 0
+        jpg, seq = await cast_mgr.wait_frame(after_seq=after_seq, timeout_sec=0.8)
+        if not jpg:
+            return web.Response(status=503, text="no frame")
+        return web.Response(
+            body=jpg,
+            content_type="image/jpeg",
+            headers={"Cache-Control": "no-store", "X-Frame-Seq": str(seq)},
+        )
+
+    async def api_cast_stream(req):
+        if not cast_mgr.running:
+            return web.Response(status=503, text="cast inactive")
+        return await cast_mgr.stream_response(req)
+
+    async def api_usb_detach(_req):
+        await usb_pusher.stop_push(send_eof=False)
+        return web.json_response({"ok": True, "usb": usb_pusher.status_dict()})
 
     async def api_monitor_frame(req):
         if not mon_mgr.running:
@@ -4322,9 +5523,18 @@ def create_app():
     app.router.add_post("/api/tv/vol", lambda r: proxy_tv(r, "/api/vol", "dir"))
     app.router.add_get("/api/monitor/displays", api_monitor_displays)
     app.router.add_post("/api/monitor/start", api_monitor_start)
+    app.router.add_post("/api/monitor/attach", api_monitor_attach)
     app.router.add_post("/api/monitor/stop", api_monitor_stop)
     app.router.add_get("/api/monitor/frame.jpg", api_monitor_frame)
     app.router.add_get("/api/monitor/stream", api_monitor_stream)
+    app.router.add_get("/api/cast/status", api_cast_status)
+    app.router.add_post("/api/cast/toggle", api_cast_toggle)
+    app.router.add_post("/api/cast/preset", api_cast_preset)
+    app.router.add_post("/api/cast/audio_output", api_cast_audio_output)
+    app.router.add_post("/api/cast/attach", api_cast_attach)
+    app.router.add_get("/api/cast/frame.jpg", api_cast_frame)
+    app.router.add_get("/api/cast/stream", api_cast_stream)
+    app.router.add_post("/api/usb/detach", api_usb_detach)
     return app
 
 
