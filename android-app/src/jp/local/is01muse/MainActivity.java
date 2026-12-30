@@ -24,6 +24,7 @@ import android.util.Log;
 import android.view.KeyEvent;
 import android.view.Menu;
 import android.view.MenuItem;
+import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
@@ -37,6 +38,7 @@ import android.widget.FrameLayout;
 import java.io.BufferedInputStream;
 import java.io.DataInputStream;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.lang.reflect.Method;
 import java.net.HttpURLConnection;
 import java.net.InetAddress;
@@ -44,6 +46,8 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.URL;
 import java.util.Calendar;
+import java.util.LinkedList;
+import java.util.Locale;
 
 public class MainActivity extends Activity {
     private static final String DEFAULT_URL = "http://192.168.1.100:8098/";
@@ -68,6 +72,10 @@ public class MainActivity extends Activity {
     private volatile HttpURLConnection activeTvConn = null;
     private volatile ServerSocket activeServerSocket = null;
     private volatile Socket activeUsbSocket = null;
+    private final LinkedList<String> usbTouchQueue = new LinkedList<String>();
+    private Thread usbTouchThread = null;
+    private volatile boolean usbTouchRunning = false;
+    private long lastTouchMoveMs = 0L;
     private final Object frameLock = new Object();
     private byte[] slotBuf = new byte[128 * 1024];
     private int slotLen = 0;
@@ -448,11 +456,89 @@ public class MainActivity extends Activity {
                 webView.loadUrl("javascript:exitMonFullscreen();");
             } else if ("cast".equals(kind)) {
                 webView.loadUrl("javascript:exitCastFullscreen();");
+            } else if ("carplay".equals(kind)) {
+                webView.loadUrl("javascript:exitCarPlayFullscreen(true);");
             } else {
                 webView.loadUrl("javascript:exitTvFullscreen();");
             }
         }
         applyBrightness();
+    }
+
+    private void enqueueUsbTouch(int id, float nx, float ny, int down) {
+        if (nx < 0.0f) nx = 0.0f;
+        if (nx > 1.0f) nx = 1.0f;
+        if (ny < 0.0f) ny = 0.0f;
+        if (ny > 1.0f) ny = 1.0f;
+        String line = String.format(Locale.US, "T %d %.4f %.4f %d\n", id, nx, ny, down);
+        synchronized (usbTouchQueue) {
+            if (usbTouchQueue.size() >= 32) {
+                usbTouchQueue.removeFirst();
+            }
+            usbTouchQueue.addLast(line);
+            usbTouchQueue.notifyAll();
+        }
+    }
+
+    private void startUsbTouchWorker() {
+        stopUsbTouchWorker();
+        usbTouchRunning = true;
+        synchronized (usbTouchQueue) {
+            usbTouchQueue.clear();
+        }
+        usbTouchThread = new Thread(new Runnable() {
+            public void run() {
+                while (usbTouchRunning) {
+                    String line = null;
+                    synchronized (usbTouchQueue) {
+                        while (usbTouchRunning && usbTouchQueue.isEmpty()) {
+                            try {
+                                usbTouchQueue.wait(500);
+                            } catch (InterruptedException ie) {
+                                break;
+                            }
+                        }
+                        if (!usbTouchRunning) {
+                            break;
+                        }
+                        if (!usbTouchQueue.isEmpty()) {
+                            line = usbTouchQueue.removeFirst();
+                        }
+                    }
+                    if (line == null) {
+                        continue;
+                    }
+                    Socket sock = activeUsbSocket;
+                    if (sock == null) {
+                        continue;
+                    }
+                    try {
+                        OutputStream os = sock.getOutputStream();
+                        os.write(line.getBytes("US-ASCII"));
+                        os.flush();
+                    } catch (Exception e) {
+                        Log.w("IS01Muse", "USB touch send err: " + e.toString());
+                    }
+                }
+            }
+        }, "IS01UsbTouch");
+        usbTouchThread.start();
+    }
+
+    private void stopUsbTouchWorker() {
+        usbTouchRunning = false;
+        synchronized (usbTouchQueue) {
+            usbTouchQueue.clear();
+            usbTouchQueue.notifyAll();
+        }
+        Thread t = usbTouchThread;
+        usbTouchThread = null;
+        if (t != null) {
+            try {
+                t.join(200);
+            } catch (Exception ignored) {
+            }
+        }
     }
 
     private void startNativeTvStream() {
@@ -540,6 +626,11 @@ public class MainActivity extends Activity {
             rxFrameTotal = 0;
         }
         nativeTvFsRunning = true;
+        if (isUsb && "carplay".equals(activeStreamKind)) {
+            startUsbTouchWorker();
+        } else {
+            stopUsbTouchWorker();
+        }
         Log.i("IS01Muse", "NativeFS starting (" + activeStreamKind + ", mode=" + mode + "): " + streamUrl);
 
         tvStreamThread = new Thread(new Runnable() {
@@ -811,6 +902,7 @@ public class MainActivity extends Activity {
     private void stopNativeTvStream() {
         streamGen++;
         nativeTvFsRunning = false;
+        stopUsbTouchWorker();
         ServerSocket ss = activeServerSocket;
         activeServerSocket = null;
         if (ss != null) {
@@ -1451,8 +1543,39 @@ public class MainActivity extends Activity {
         fsSurfaceView = new SurfaceView(this);
         fsSurfaceView.setVisibility(View.GONE);
         fsSurfaceView.setClickable(true);
+        fsSurfaceView.setOnTouchListener(new View.OnTouchListener() {
+            public boolean onTouch(View v, MotionEvent event) {
+                if (!nativeTvFsRunning || !"carplay".equals(activeStreamKind)) {
+                    return false;
+                }
+                int w = (surfaceW > 0) ? surfaceW : v.getWidth();
+                int h = (surfaceH > 0) ? surfaceH : v.getHeight();
+                if (w <= 0 || h <= 0) {
+                    return true;
+                }
+                float nx = event.getX() / (float) w;
+                float ny = event.getY() / (float) h;
+                int act = event.getAction();
+                if (act == MotionEvent.ACTION_DOWN) {
+                    lastTouchMoveMs = System.currentTimeMillis();
+                    enqueueUsbTouch(0, nx, ny, 1);
+                } else if (act == MotionEvent.ACTION_MOVE) {
+                    long now = System.currentTimeMillis();
+                    if (now - lastTouchMoveMs >= 25L) {
+                        lastTouchMoveMs = now;
+                        enqueueUsbTouch(0, nx, ny, 1);
+                    }
+                } else if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) {
+                    enqueueUsbTouch(0, nx, ny, 0);
+                }
+                return true;
+            }
+        });
         fsSurfaceView.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
+                if ("carplay".equals(activeStreamKind)) {
+                    return;
+                }
                 exitNativeTvFullscreen(true);
             }
         });
@@ -1525,6 +1648,8 @@ public class MainActivity extends Activity {
                     webView.loadUrl("javascript:exitMonFullscreen();");
                 } else if ("cast".equals(activeStreamKind)) {
                     webView.loadUrl("javascript:exitCastFullscreen();");
+                } else if ("carplay".equals(activeStreamKind)) {
+                    webView.loadUrl("javascript:exitCarPlayFullscreen(true);");
                 } else {
                     webView.loadUrl("javascript:exitTvFullscreen();");
                 }

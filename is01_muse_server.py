@@ -35,6 +35,9 @@ from aiohttp import web, WSMsgType
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 ASSETS_DIR = SCRIPT_DIR / "assets"
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+from carplay_manager import CarPlayManager
 IS01_SERIAL = os.environ.get("IS01_SERIAL", "").strip()
 WEATHER_LAT = os.environ.get("WEATHER_LAT", "35.6812")
 WEATHER_LON = os.environ.get("WEATHER_LON", "139.7671")
@@ -937,6 +940,32 @@ class TvProcessManager:
             pass
         return found
 
+    def _has_external_gui_tv_sync(self):
+        watch_script = str(SCRIPT_DIR / "watch.sh")
+        tv_bin = str(SCRIPT_DIR / "IS01TV")
+        my_pid = os.getpid()
+        try:
+            out = subprocess.check_output(
+                ["ps", "-ax", "-o", "pid=,command="],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=4,
+            )
+            for line in out.splitlines():
+                parts = line.strip().split(None, 1)
+                if len(parts) < 2 or not parts[0].isdigit():
+                    continue
+                if int(parts[0]) == my_pid:
+                    continue
+                cmd = parts[1]
+                if watch_script in cmd:
+                    return True
+                if tv_bin in cmd and "--headless" not in cmd:
+                    return True
+        except Exception:
+            pass
+        return False
+
     def _pid_alive(self, pid):
         try:
             os.kill(pid, 0)
@@ -1007,6 +1036,9 @@ class TvProcessManager:
                         rem["error"] = "stop_failed"
                         return rem
                     return {"ok": True, "running": False, "managed": False, "ch": 0, "chName": "停止中", "quality": "", "audio": False, "clients": 0}
+                if await asyncio.to_thread(self._has_external_gui_tv_sync):
+                    logging.info("Skipping dtvserver release: external GUI IS01TV is running")
+                    return {"ok": True, "running": False, "managed": False, "ch": 0, "chName": "停止中", "quality": "", "audio": False, "clients": 0}
                 await asyncio.to_thread(self._release_dtvserver_sync)
                 return {"ok": True, "running": False, "managed": False, "ch": 0, "chName": "停止中", "quality": "", "audio": False, "clients": 0}
 
@@ -1072,6 +1104,7 @@ class UsbStreamPusher:
     """Pushes length-prefixed JPEG frames to IS01 ServerSocket via adb forward."""
 
     SERIAL = IS01_SERIAL
+    HOST_PORT = 18698
     USB_PORT = 18098
 
     def __init__(self):
@@ -1125,7 +1158,7 @@ class UsbStreamPusher:
             return False
         try:
             proc = await asyncio.create_subprocess_exec(
-                *_adb_cmd("forward", "tcp:%d" % self.USB_PORT, "tcp:%d" % self.USB_PORT),
+                *_adb_cmd("forward", "tcp:%d" % self.HOST_PORT, "tcp:%d" % self.USB_PORT),
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.PIPE,
             )
@@ -1197,7 +1230,7 @@ class UsbStreamPusher:
         while time.monotonic() < deadline:
             try:
                 reader, writer = await asyncio.wait_for(
-                    asyncio.open_connection("127.0.0.1", self.USB_PORT),
+                    asyncio.open_connection("127.0.0.1", self.HOST_PORT),
                     timeout=0.8,
                 )
                 sock = writer.get_extra_info("socket")
@@ -1222,16 +1255,43 @@ class UsbStreamPusher:
                 await asyncio.sleep(0.15)
         return None, None
 
+    async def _read_touch_loop(self, reader, source_mgr):
+        try:
+            while self.pushing and source_mgr.running:
+                line = await reader.readline()
+                if not line:
+                    break
+                text = line.decode("ascii", "ignore").strip()
+                if not text:
+                    continue
+                parts = text.split()
+                if len(parts) == 5 and parts[0] == "T":
+                    try:
+                        tid = int(parts[1])
+                        tx = float(parts[2])
+                        ty = float(parts[3])
+                        down = int(parts[4])
+                        await source_mgr.on_touch(tid, tx, ty, down)
+                    except Exception as exc:
+                        logging.debug("UsbStreamPusher touch parse/send err: %s", exc)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logging.debug("UsbStreamPusher touch loop ended: %s", exc)
+
     async def _push_loop(self, source_mgr, mode_name, send_eof_on_stop):
         eof_sent = False
+        touch_task = None
         try:
-            logging.info("UsbStreamPusher connecting (%s, port=%d)...", mode_name, self.USB_PORT)
+            logging.info("UsbStreamPusher connecting (%s, host_port=%d->%d)...", mode_name, self.HOST_PORT, self.USB_PORT)
             reader, writer = await self._connect_is01()
             if writer is None:
                 logging.warning("UsbStreamPusher connect timeout (%s)", mode_name)
                 return
             self._writer = writer
             logging.info("UsbStreamPusher connected (%s)", mode_name)
+            if hasattr(source_mgr, "on_touch"):
+                touch_task = asyncio.create_task(self._read_touch_loop(reader, source_mgr))
             last_seq = 0
             last_send_at = 0.0
             warmup_resends = 3
@@ -1291,6 +1351,9 @@ class UsbStreamPusher:
         except Exception as exc:
             logging.info("UsbStreamPusher ended (%s): %s", mode_name, exc)
         finally:
+            if touch_task is not None and not touch_task.done():
+                touch_task.cancel()
+                await asyncio.gather(touch_task, return_exceptions=True)
             if not eof_sent:
                 await self._close_writer(send_eof=False)
             if self._source_mgr is source_mgr:
@@ -1659,6 +1722,7 @@ class UsbAudioPusher:
     """Streams S16LE mono PCM audio to IS01 CastAudio ServerSocket via adb forward."""
 
     SERIAL = IS01_SERIAL
+    HOST_AUDIO_PORT = 18701
     AUDIO_PORT = 18101
     SAMPLE_RATE = 24000
     CHANNELS = 1
@@ -1675,7 +1739,7 @@ class UsbAudioPusher:
     async def ensure_forward(self):
         try:
             proc = await asyncio.create_subprocess_exec(
-                *_adb_cmd("forward", "tcp:%d" % self.AUDIO_PORT, "tcp:%d" % self.AUDIO_PORT),
+                *_adb_cmd("forward", "tcp:%d" % self.HOST_AUDIO_PORT, "tcp:%d" % self.AUDIO_PORT),
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.PIPE,
             )
@@ -1737,7 +1801,7 @@ class UsbAudioPusher:
         for _ in range(4):
             try:
                 reader, writer = await asyncio.wait_for(
-                    asyncio.open_connection("127.0.0.1", self.AUDIO_PORT),
+                    asyncio.open_connection("127.0.0.1", self.HOST_AUDIO_PORT),
                     timeout=0.8,
                 )
                 sock = writer.get_extra_info("socket")
@@ -1770,7 +1834,7 @@ class UsbAudioPusher:
                 return
             self._writer = writer
             self.streaming = True
-            logging.info("UsbAudioPusher connected (port=%d, %dHz, ch=%d)", self.AUDIO_PORT, self.SAMPLE_RATE, self.CHANNELS)
+            logging.info("UsbAudioPusher connected (host_port=%d->%d, %dHz, ch=%d)", self.HOST_AUDIO_PORT, self.AUDIO_PORT, self.SAMPLE_RATE, self.CHANNELS)
             while True:
                 try:
                     chunk = await asyncio.wait_for(self._queue.get(), timeout=1.5)
@@ -1795,8 +1859,8 @@ class AirPlayCastManager:
     UXPLAY_BIN = Path(os.environ.get("UXPLAY_BIN", str(SCRIPT_DIR / ".tools" / "UxPlay" / "build" / "uxplay")))
     AIRPLAY_NAME = "IS01"
     INGEST_HOST = "127.0.0.1"
-    INGEST_PORT = 18099
-    AUDIO_INGEST_PORT = 18100
+    INGEST_PORT = 18699
+    AUDIO_INGEST_PORT = 18700
     PRESETS = {
         "smooth": {"width": 640, "height": 320, "quality": 58, "fps": 30, "label": "30fps"},
         "crisp": {"width": 960, "height": 480, "quality": 65, "fps": 30, "label": "くっきり"},
@@ -3403,9 +3467,9 @@ body.native .proc-tbl td { padding: 2px 3px; }
   font-size: 13px;
   text-align: center;
 }
-body.native .mon-stage { width: 416px; height: 208px; }
-body.native .mon-empty { width: 416px; height: 208px; line-height: 208px; font-size: 10px; }
-body.native #monVideoImg { width: 416px; height: 208px; }
+body.native .mon-stage { width: 416px; height: 158px; }
+body.native .mon-empty { width: 416px; height: 158px; line-height: 158px; font-size: 10px; }
+body.native #monVideoImg { width: 316px; height: 158px; }
 .mon-disp-row {
   padding: 5px 6px;
   margin-bottom: 4px;
@@ -3697,22 +3761,37 @@ body.native .mon-disp-row { padding: 4px 5px; font-size: 10px; margin-bottom: 3p
   <table width="100%" cellspacing="0" cellpadding="0">
     <tr valign="top">
       <td width="68%" style="padding-right:6px;">
-        <div class="card" style="padding:4px; margin-bottom:0;">
+        <div class="card" style="padding:4px; margin-bottom:4px;">
           <div class="mon-stage" onclick="if(curMonRunning) enterMonFullscreen();" style="cursor:pointer;">
             <img id="monVideoImg" width="560" height="280" style="display:none; background-color:#000000; border:0; cursor:pointer;" alt="Extended Monitor">
             <div id="monVideoEmpty" class="mon-empty">停止中（「開始」で拡張画面を表示）</div>
           </div>
         </div>
+        <div class="card" style="padding:4px 7px; margin-bottom:0;">
+          <table width="100%" cellspacing="0" cellpadding="0">
+            <tr>
+              <td style="padding-right:6px; white-space:nowrap;">
+                <span class="card-title" style="display:inline; margin-right:6px;">CarPlay (iPhone USB)</span>
+                <span id="cpStatusLine" class="muted">状態: 停止中</span>
+              </td>
+              <td align="right" width="236" style="white-space:nowrap;">
+                <a href="javascript:void(0)" onclick="carplayToggleAudioOut()" id="cpAudioBtn" class="btn btn-on" style="padding:3px 6px; font-size:10px; white-space:nowrap; margin-right:3px;">音: IS01</a>
+                <a href="javascript:void(0)" onclick="carplayToggle()" id="cpToggleBtn" class="btn btn-acc" style="padding:3px 6px; font-size:10px; white-space:nowrap; margin-right:3px;">CarPlay開始</a>
+                <a href="javascript:void(0)" onclick="enterCarPlayFullscreen()" id="cpFsBtn" class="btn" style="padding:3px 6px; font-size:10px; white-space:nowrap;">全画面操作</a>
+              </td>
+            </tr>
+          </table>
+        </div>
       </td>
       <td width="32%">
-        <div class="card" style="padding:6px 7px; margin-bottom:5px;">
+        <div class="card" style="padding:4px 6px; margin-bottom:4px;">
           <div class="card-title">拡張ディスプレイ</div>
           <div id="monDisplayList" class="muted">読み込み中...</div>
         </div>
-        <div class="card" style="padding:6px 7px; margin-bottom:0;">
+        <div class="card" style="padding:4px 6px; margin-bottom:0;">
           <div class="card-title">AirPlayキャスト (IS01)</div>
-          <div id="castStatusLine" class="muted" style="margin-bottom:4px;">状態: 初期化中...</div>
-          <table width="100%" cellspacing="0" cellpadding="0" style="margin-bottom:3px;">
+          <div id="castStatusLine" class="muted" style="margin-bottom:3px;">状態: 初期化中...</div>
+          <table width="100%" cellspacing="0" cellpadding="0" style="margin-bottom:2px;">
             <tr>
               <td width="50%" style="padding-right:2px; padding-bottom:2px;">
                 <a href="javascript:void(0)" onclick="castToggleEnabled()" id="castToggleBtn" class="btn btn-on" style="display:block; padding:3px 2px; font-size:9px; white-space:nowrap;">待機: ON</a>
@@ -3730,7 +3809,7 @@ body.native .mon-disp-row { padding: 4px 5px; font-size: 10px; margin-bottom: 3p
               </td>
             </tr>
           </table>
-          <div id="usbModeLine" class="muted" style="font-size:9px; line-height:12px;">転送: 確認中 / f:全画面</div>
+          <div id="usbModeLine" class="muted" style="font-size:9px; line-height:11px;">転送: 確認中 / f:全画面</div>
         </div>
       </td>
     </tr>
@@ -3784,6 +3863,13 @@ var castBusy = false;
 var curUsbAvailable = false;
 var curCastAudioOut = 'mac';
 var curCastPreset = 'crisp';
+var curCpRunning = false;
+var curCpAudioOut = 'is01';
+var curCpActive = false;
+var curCpSessionId = 0;
+var cpFullscreen = false;
+var cpDismissedSession = 0;
+var cpBusy = false;
 
 var CHANNELS = [
   [27, "NHK"], [26, "Eテレ"], [25, "日テレ"], [24, "テレ朝"],
@@ -4144,6 +4230,11 @@ function renderState(d) {
   // AirPlay cast status
   if (d.cast) {
     renderCastStatus(d.cast);
+  }
+
+  // CarPlay status
+  if (d.carplay) {
+    renderCarPlayStatus(d.carplay);
   }
 }
 
@@ -4955,6 +5046,112 @@ function exitCastFullscreen(userDismiss) {
   xhrPost('/api/usb/detach', '', function() {});
 }
 
+function renderCarPlayStatus(cp) {
+  if (!cp) return;
+  curCpRunning = !!cp.running;
+  curCpActive = !!cp.active;
+  curCpSessionId = cp.session_id || 0;
+  var st = document.getElementById('cpStatusLine');
+  if (st) {
+    if (curCpActive) {
+      var fpsTxt = cp.fps_in ? (' ' + cp.fps_in.toFixed(1) + 'fps') : '';
+      st.innerHTML = '<span style="color:#6ee7b7; font-weight:bold;">CarPlay表示中</span>' + esc(fpsTxt);
+    } else if (curCpRunning) {
+      st.innerHTML = '<span style="color:#fde68a;">' + esc(cp.state_text || '接続待機中...') + '</span>';
+    } else if (cp.last_error) {
+      st.innerHTML = '<span style="color:#fca5a5;">' + esc(cp.last_error) + '</span>';
+    } else {
+      st.innerHTML = '状態: 停止中';
+    }
+  }
+  var tb = document.getElementById('cpToggleBtn');
+  if (tb) {
+    tb.innerHTML = curCpRunning ? 'CarPlay停止' : 'CarPlay開始';
+    tb.className = curCpRunning ? 'btn btn-danger' : 'btn btn-acc';
+  }
+  var fb = document.getElementById('cpFsBtn');
+  if (fb) {
+    fb.className = curCpActive ? 'btn btn-on' : 'btn';
+  }
+  curCpAudioOut = cp.audio_out || 'is01';
+  var ab = document.getElementById('cpAudioBtn');
+  if (ab) {
+    if (curCpAudioOut === 'is01') {
+      ab.innerHTML = '音: IS01';
+      ab.className = 'btn btn-on';
+    } else if (curCpAudioOut === 'off') {
+      ab.innerHTML = '音: OFF';
+      ab.className = 'btn';
+    } else {
+      ab.innerHTML = '音: Mac';
+      ab.className = 'btn btn-on';
+    }
+  }
+  if (window.IS01App && window.IS01App.startNativeStreamFullscreen) {
+    if (curCpActive && cp.auto_fs !== false && !cpFullscreen && curCpSessionId !== cpDismissedSession) {
+      enterCarPlayFullscreen();
+    } else if (!curCpRunning && cpFullscreen) {
+      exitCarPlayFullscreen(false);
+    }
+  }
+}
+
+function carplayToggleAudioOut() {
+  var next = (curCpAudioOut === 'is01') ? 'mac' : ((curCpAudioOut === 'mac') ? 'off' : 'is01');
+  xhrPost('/api/carplay/audio_output', 'target=' + next, function(err, d) {
+    if (!err && d) renderCarPlayStatus(d);
+    else loadState();
+  });
+}
+
+function carplayToggle() {
+  if (cpBusy) return;
+  cpBusy = true;
+  var next = curCpRunning ? '0' : '1';
+  var st = document.getElementById('cpStatusLine');
+  if (st) st.innerHTML = next === '1' ? '接続開始中...' : '停止中...';
+  xhrPost('/api/carplay/toggle', 'on=' + next, function(err, d) {
+    cpBusy = false;
+    if (!err && d) renderCarPlayStatus(d);
+    else loadState();
+  });
+}
+
+function enterCarPlayFullscreen() {
+  if (cpFullscreen) return;
+  if (!curCpRunning) return;
+  if (tvFullscreen) exitTvFullscreen();
+  if (monFullscreen) exitMonFullscreen();
+  if (castFullscreen) exitCastFullscreen(true);
+  cpFullscreen = true;
+  cpDismissedSession = 0;
+  if (window.IS01App && window.IS01App.startNativeStreamFullscreen) {
+    xhrPost('/api/carplay/attach', '', function(err, d) {
+      if (!cpFullscreen) return;
+      var url = window.location.protocol + '//' + window.location.host + '/api/carplay/stream';
+      if (!err && d && d.url) {
+        if (d.url.indexOf('usb://') === 0) url = d.url;
+        else url = window.location.protocol + '//' + window.location.host + d.url;
+      }
+      try { window.IS01App.startNativeStreamFullscreen(url, 'carplay'); } catch (e) {}
+    });
+    return;
+  }
+  window.open('/api/carplay/frame.jpg?t=' + (new Date().getTime()), '_blank');
+}
+
+function exitCarPlayFullscreen(userDismiss) {
+  if (!cpFullscreen) return;
+  cpFullscreen = false;
+  if (userDismiss && curCpActive && curCpSessionId) {
+    cpDismissedSession = curCpSessionId;
+  }
+  if (window.IS01App && window.IS01App.stopNativeStreamFullscreen) {
+    try { window.IS01App.stopNativeStreamFullscreen(); } catch (e) {}
+  }
+  xhrPost('/api/usb/detach', '', function() {});
+}
+
 function enterMonFullscreen() {
   if (monFullscreen) return;
   if (!curMonRunning || curTab !== 'mon') return;
@@ -4989,7 +5186,8 @@ function exitMonFullscreen() {
 }
 
 function enterCurrentFullscreen() {
-  if (curCastActive) enterCastFullscreen();
+  if (curCpActive) enterCarPlayFullscreen();
+  else if (curCastActive) enterCastFullscreen();
   else if (curTab === 'tv') enterTvFullscreen();
   else if (curTab === 'mon') enterMonFullscreen();
 }
@@ -5010,6 +5208,13 @@ document.onkeydown = function(e) {
   if (monFullscreen) {
     if (kc === 27 || kc === 13 || kc === 32 || kc === 70) {
       exitMonFullscreen();
+      return false;
+    }
+    return true;
+  }
+  if (cpFullscreen) {
+    if (kc === 27 || kc === 70) {
+      exitCarPlayFullscreen(true);
       return false;
     }
     return true;
@@ -5056,7 +5261,7 @@ document.onkeydown = function(e) {
   var stateTickCount = 0;
   setInterval(function() {
     stateTickCount++;
-    if ((tvFullscreen || monFullscreen || castFullscreen) && (stateTickCount % 3 !== 0)) {
+    if ((tvFullscreen || monFullscreen || castFullscreen || cpFullscreen) && (stateTickCount % 3 !== 0)) {
       return;
     }
     loadState();
@@ -5101,11 +5306,13 @@ def create_app():
     usb_pusher = UsbStreamPusher()
     usb_audio_pusher = UsbAudioPusher()
     mon_mgr = MonitorManager(usb_pusher=usb_pusher)
+    carplay_mgr = CarPlayManager(usb_pusher=usb_pusher, usb_audio_pusher=usb_audio_pusher)
 
     async def on_cast_session_start():
         await asyncio.gather(
             tv_mgr.stop(),
             mon_mgr.stop(),
+            carplay_mgr.stop(),
             return_exceptions=True,
         )
 
@@ -5125,6 +5332,7 @@ def create_app():
     app["usb_audio_pusher"] = usb_audio_pusher
     app["mon_mgr"] = mon_mgr
     app["cast_mgr"] = cast_mgr
+    app["carplay_mgr"] = carplay_mgr
 
     async def on_startup(_app):
         muse.start()
@@ -5137,6 +5345,7 @@ def create_app():
 
     async def on_cleanup(_app):
         await is01_mic.set_enabled(False)
+        await carplay_mgr.stop()
         await cast_mgr.stop()
         await mon_mgr.stop_watchdog()
         await mon_mgr.stop()
@@ -5244,6 +5453,7 @@ def create_app():
             "tv": tv,
             "monitor": mon_mgr.status_dict(),
             "cast": cast_mgr.status_dict(),
+            "carplay": carplay_mgr.status_dict(),
             "usb": {"available": usb_ok, "prefer_usb": usb_pusher.prefer_usb, "pushing": usb_pusher.pushing},
         })
 
@@ -5411,6 +5621,8 @@ def create_app():
 
     async def api_monitor_start(req):
         await tv_mgr.stop()
+        if carplay_mgr.running:
+            await carplay_mgr.stop()
         if cast_mgr.active:
             await cast_mgr.drop_active_session()
         raw = await req.text()
@@ -5494,6 +5706,73 @@ def create_app():
         await usb_pusher.stop_push(send_eof=False)
         return web.json_response({"ok": True, "usb": usb_pusher.status_dict()})
 
+    async def api_carplay_status(_req):
+        await usb_pusher.check_adb_connected()
+        return web.json_response(carplay_mgr.status_dict())
+
+    async def api_carplay_toggle(req):
+        raw = await req.text()
+        data = parse_form_or_json(raw)
+        on_raw = str(data.get("on") if "on" in data else req.query.get("on", "")).strip().lower()
+        if on_raw in ("1", "true", "on", "yes"):
+            next_on = True
+        elif on_raw in ("0", "false", "off", "no"):
+            next_on = False
+        else:
+            next_on = not carplay_mgr.running
+        if next_on:
+            await tv_mgr.stop()
+            await mon_mgr.stop()
+            if cast_mgr.active:
+                await cast_mgr.drop_active_session()
+            return web.json_response(await carplay_mgr.start())
+        return web.json_response(await carplay_mgr.stop())
+
+    async def api_carplay_audio_output(req):
+        raw = await req.text()
+        data = parse_form_or_json(raw)
+        tgt = str(data.get("target") or req.query.get("target") or "").strip().lower()
+        if tgt not in ("mac", "is01", "off"):
+            cur = carplay_mgr.audio_out
+            tgt = "mac" if cur == "is01" else ("off" if cur == "mac" else "is01")
+        return web.json_response(await carplay_mgr.set_audio_out(tgt))
+
+    async def api_carplay_attach(_req):
+        if not carplay_mgr.running:
+            return web.json_response({"ok": False, "error": "carplay not running"}, status=503)
+        if await usb_pusher.start_push(carplay_mgr, mode_name="carplay", send_eof_on_stop=True):
+            return web.json_response({"ok": True, "transport": "usb", "url": "usb://%d" % usb_pusher.USB_PORT})
+        return web.json_response({"ok": True, "transport": "http", "url": "/api/carplay/stream"})
+
+    async def api_carplay_touch(req):
+        raw = await req.text()
+        data = parse_form_or_json(raw)
+        tid = int(data.get("id", 0))
+        tx = float(data.get("x", 0.5))
+        ty = float(data.get("y", 0.5))
+        down = int(data.get("down", 1))
+        ok = await carplay_mgr.on_touch(tid, tx, ty, down)
+        return web.json_response({"ok": ok, "touches": carplay_mgr.touches})
+
+    async def api_carplay_frame(req):
+        if not carplay_mgr.running:
+            return web.Response(status=503, text="carplay inactive")
+        after = req.query.get("after", "").strip()
+        after_seq = int(after) if after.isdigit() else 0
+        jpg, seq = await carplay_mgr.wait_frame(after_seq=after_seq, timeout_sec=0.8)
+        if not jpg:
+            return web.Response(status=503, text="no frame")
+        return web.Response(
+            body=jpg,
+            content_type="image/jpeg",
+            headers={"Cache-Control": "no-store", "X-Frame-Seq": str(seq)},
+        )
+
+    async def api_carplay_stream(req):
+        if not carplay_mgr.running:
+            return web.Response(status=503, text="carplay inactive")
+        return await carplay_mgr.stream_response(req)
+
     async def api_monitor_frame(req):
         if not mon_mgr.running:
             return web.Response(status=503, text="monitor stopped")
@@ -5535,6 +5814,13 @@ def create_app():
     app.router.add_get("/api/cast/frame.jpg", api_cast_frame)
     app.router.add_get("/api/cast/stream", api_cast_stream)
     app.router.add_post("/api/usb/detach", api_usb_detach)
+    app.router.add_get("/api/carplay/status", api_carplay_status)
+    app.router.add_post("/api/carplay/toggle", api_carplay_toggle)
+    app.router.add_post("/api/carplay/audio_output", api_carplay_audio_output)
+    app.router.add_post("/api/carplay/attach", api_carplay_attach)
+    app.router.add_post("/api/carplay/touch", api_carplay_touch)
+    app.router.add_get("/api/carplay/frame.jpg", api_carplay_frame)
+    app.router.add_get("/api/carplay/stream", api_carplay_stream)
     return app
 
 

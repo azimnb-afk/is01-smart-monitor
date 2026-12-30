@@ -4,6 +4,7 @@
 
 - **前編記事（note）**: [古いIS01（Android 1.6）をrootなしでMac mini＆スマホ＆Echo Show 8のワンセグチューナーにした話](https://note.com/azimnb/n/n0ae38937f328)
 - **後編記事（note）**: [【後編】16年前のIS01を卓上スマートモニターにした話｜echo-muse・ワンセグ・アクティビティモニタ・拡張モニター全部乗せ！](https://note.com/azimnb/n/nc8fdcd424c43)
+- **番外編記事（note）**: [【番外編】16年前のIS01をAirPlayキャストモニターにした話｜USB 30fps・iPadミラーリング・YouTube HLSを960×480くっきりで映すまで](https://note.com/azimnb/n/n5bcec0342c77)
 - **音声常駐の着想元**: [nuitsjp/echo-muse](https://github.com/nuitsjp/echo-muse)（Android 1.6 には本体そのままを導入できないため、Mac 母艦と連携する構成にしています）
 
 > **注意**: 個人環境固有の情報（ADB シリアル、LAN IP、自宅座標、アバター画像、API キー、署名鍵、モデル重み、他社 APK 等）は含めていません。ご自身の環境に合わせて設定してください。
@@ -17,7 +18,7 @@
 | **`[1] Muse`** | `1` | 遠目で見やすい 3 カラムダッシュボード（時計・天気・予定・AI 使用量・音声対話 `Hey Muse` 連携）。開くとワンセグを自動停止。 |
 | **`[2] ワンセグ`** | `2` | `/dev/binder` 経由で `dtv.server` から直接映像（320×180）を取得し、Mac 側（MetalFX / Real-ESRGAN MPSGraph）で高画質化して配信。ネイティブ `SurfaceView` 全画面対応（実測 約 14〜15 fps）。 |
 | **`[3] Mac状況`** | `3` | Mac の CPU / メモリ / ディスク / プロセス監視と、IS01 本体の電池・電圧・温度・空き RAM 表示。 |
-| **`[4] モニター`** | `4` | BetterDisplay 仮想ディスプレイ（`960×480`・HiDPI OFF）＋ macOS 標準 `ScreenCaptureKit` 拡張モニター、および **`UxPlay` 経由の AirPlay キャスト（画面ミラーリング＋YouTube HLS）**。USB 高速転送（`adb forward` Push・最大 30fps）対応。カード内ボタンで `画質: くっきり / 30fps` と `音: Mac / IS01 / OFF` をワンタップ切替可能（標準：`960×480` くっきり ＋ 音: Mac）。 |
+| **`[4] モニター`** | `4` | BetterDisplay 仮想ディスプレイ（`960×480`・HiDPI OFF）＋ macOS 標準 `ScreenCaptureKit` 拡張モニター、**`UxPlay` 経由の AirPlay キャスト（画面ミラーリング＋YouTube HLS）**、および **Mac ネイティブ Apple CarPlay レシーバー（USB 接続・非 root・960×480 / 30fps・タッチ逆送・IS01/Mac/OFF 音声切替・無音ゲート）**。USB 高速転送（`adb forward` Push・最大 30fps）対応。AirPlay キャスト開始時は自動で CarPlay を停止する排他連携済み。 |
 
 - **`F` キー / 映像タップ**: 完全 `960×480` ゼロバー全画面表示（`SoftGuideManager.setFullScreenMode(true)` リフレクション使用）
 - **`戻る` / 画面タップ**: 全画面解除
@@ -29,6 +30,7 @@
 ![[3] Mac状況 タブ](docs/images/tab3_mac_status.png)
 ![[4] モニター タブ](docs/images/tab4_monitor.png)
 ![拡張モニター 960×480 全画面表示](docs/images/monitor_fullscreen.png)
+![IS01実機で動くCarPlayダッシュボード（地図エリアマスク済み）](docs/images/carplay_dashboard.png)
 
 *※公開用に地名・予定名・ユーザー名・テレビ映像はマスク／モザイク処理済みです。*
 
@@ -47,6 +49,7 @@
 | **USB 映像テスト（実写級）** | `640×320` | なし | **28.0〜29.6 fps** | 平均 31 KB |
 | **AirPlay（YouTube HLS・バランス）** | `640×320`（q=58） | IS01 本体（24kHz モノラル） | **17.3〜18.1 fps** | `dropped=0`, 平均描画 `21〜22 ms` |
 | **AirPlay（YouTube HLS・標準）** | `960×480`（q=65） | **Mac mini** | **16.4〜19.0 fps** | ドットバイドット, 平均描画 `42〜53 ms` |
+| **Apple CarPlay（iPhone USB）** | `960×480` | **IS01 本体（24kHz モノラル＋無音ゲート）** / Mac / OFF | **28〜30 fps** | タッチ操作逆送対応・約 4 時間連続稼働確認済み |
 
 ---
 
@@ -89,6 +92,10 @@ flowchart LR
 - `export_realesrgan_fp16.py` — Real-ESRGAN ONNX モデルを FP16 バイナリへ変換
 - `lan_watch.sh` / `watch.sh` / `start_is01_muse.sh` / `remote.py` — 起動・操作スクリプト
 - `patches/uxplay-is01-hls.patch` — [FDH2/UxPlay](https://github.com/FDH2/UxPlay) 向けパッチ（複合 `video-sink` / `UXPLAY_HLS_AUDIO_SINK` / 単一ストリーム固定 `UXPLAY_HLS_SINGLE_STREAM=1` / YouTube HLS 向け `#EXT-X-DISCONTINUITY` 自動挿入 `UXPLAY_HLS_YT_DISCONTINUITY=1`）
+- `carplay_manager.py` — Mac ネイティブ Apple CarPlay レシーバー管理（FFmpeg 低遅延 H.264→JPEG 変換、音声受信＆無音ゲート、タッチ逆送、ライフサイクル制御）
+- `carplay/usb_carplay_mode.c` — macOS 側で iPhone を CarPlay USB モードへ切り替えるユーティリティ
+- `carplay/carkit_bridge.c` — `libimobiledevice` 経由で iPhone の CarKit サービスとローカル TCP を中継するブリッジ
+- `carplay/xcertplay-mac/` — DiPlay（`v0.2.23`）コアを macOS JVM 上で動かすランナー＆音声変換（`byteSwapS16` BE→LE 変換・動的出力切替）＋単体テスト
 
 ---
 
@@ -145,7 +152,24 @@ flowchart LR
    cmake -S .tools/UxPlay -B .tools/UxPlay/build && cmake --build .tools/UxPlay/build -j4
    ```
 
-6. **ダッシュボードサーバー起動**
+6. **（任意）Apple CarPlay レシーバーのビルド**
+   ドングル・追加 Android 端末なしで Apple CarPlay を動かす場合のみ、以下をビルドします。
+   > **重要**: 実験用 MFi 証明データ等の機密ファイル（`carplay/.vendor/offline-mfi/`）および外部の [DiPlay](https://shihabal3amri.github.io/DiPlay/) 本家ソースは、本リポジトリには同梱していません。各自でご用意ください。
+
+   ```bash
+   brew install libimobiledevice pkgconf openjdk@17 ffmpeg
+
+   # macOS USB モード切替 & CarKit ブリッジ
+   clang -Wall -O2 carplay/usb_carplay_mode.c -framework CoreFoundation -framework IOKit -o carplay/usb_carplay_mode
+   clang -Wall -O2 carplay/carkit_bridge.c $(pkg-config --cflags --libs libimobiledevice-1.0) -lpthread -o carplay/carkit_bridge
+
+   # DiPlay v0.2.23 のソースを carplay/.vendor/diplay-src/DiPlay-0.2.23/ に配置したうえでビルド
+   cd carplay/xcertplay-mac
+   JAVA_HOME=/opt/homebrew/opt/openjdk@17 ./gradlew test installDist --no-daemon
+   ```
+   証明データの配置先は既定で `carplay/.vendor/offline-mfi/`（環境変数 `CARPLAY_MFI_DIR` で変更可能）です。macOS の画面共有接続中はホスト物理スピーカーが強制ミュートされるため、既定の音声出力先は `音: IS01` にしています。
+
+7. **ダッシュボードサーバー起動**
    ```bash
    python3 is01_muse_server.py --port 8098
    # または

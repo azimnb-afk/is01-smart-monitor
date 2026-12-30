@@ -28,3 +28,16 @@ android-app/debug.keystore
 __pycache__/
 *.pyc
 .DS_Store
+
+# CarPlay vendor assets, credentials, state & compiled binaries (NEVER commit)
+carplay/.vendor/
+carplay/usb_carplay_mode
+carplay/carkit_bridge
+carplay/carkit_probe
+carplay/bt_rfcomm_probe
+carplay/IS01CarPlayBridge.app/
+carplay/*.png
+carplay/*.log
+carplay/xcertplay-mac/build/
+carplay/xcertplay-mac/.gradle/
+carplay/xcertplay-mac/.kotlin/
