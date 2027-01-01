@@ -1898,6 +1898,9 @@ final class LANStreamServer {
     private var fsStreamClients: Int = 0
     private let fsTargetW: Int = 560
     private let fsTargetH: Int = 315
+    // Keep Real-ESRGAN on the Mac and reduce JPEG decode work on the IS01.
+    private let aiFsTargetW = 416
+    private let aiFsTargetH = 234
 
     private let jpegCond = NSCondition()
     private var latestJPEG: Data?
@@ -2006,7 +2009,7 @@ final class LANStreamServer {
         fflush(stderr)
     }
 
-    func submitFrame(bgra: Data, width: Int, height: Int) {
+    func submitFrame(bgra: Data, width: Int, height: Int, quality: QualityMode) {
         lock.lock()
         let now = CFAbsoluteTimeGetCurrent()
         let wantFull = streamClients > 0
@@ -2023,7 +2026,9 @@ final class LANStreamServer {
             guard let self = self else { return }
             let fullJpg = wantFull ? self.encodeJPEG(bgra: bgra, width: width, height: height, quality: 0.78) : nil
             let smallJpg = wantSmall ? self.encodeResizedJPEG(bgra: bgra, width: width, height: height, targetW: 384, targetH: 216, quality: 0.65) : nil
-            let fsJpg = wantFs ? self.encodeResizedJPEG(bgra: bgra, width: width, height: height, targetW: self.fsTargetW, targetH: self.fsTargetH, quality: 0.65) : nil
+            let fsWidth = quality == .ai ? self.aiFsTargetW : self.fsTargetW
+            let fsHeight = quality == .ai ? self.aiFsTargetH : self.fsTargetH
+            let fsJpg = wantFs ? self.encodeResizedJPEG(bgra: bgra, width: width, height: height, targetW: fsWidth, targetH: fsHeight, quality: 0.65) : nil
             if fullJpg != nil || smallJpg != nil || fsJpg != nil {
                 self.jpegCond.lock()
                 if let fj = fullJpg {
@@ -3374,7 +3379,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 needReadback: needRB
             )
             if let bgra = res.bgraData, res.width > 0, res.height > 0 {
-                lanServer?.submitFrame(bgra: bgra, width: res.width, height: res.height)
+                lanServer?.submitFrame(bgra: bgra, width: res.width, height: res.height, quality: q)
             }
 
             frameLock.lock()

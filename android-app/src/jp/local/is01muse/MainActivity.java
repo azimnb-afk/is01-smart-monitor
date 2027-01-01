@@ -618,6 +618,7 @@ public class MainActivity extends Activity {
         }
         final int myGen = ++streamGen;
         final boolean isUsb = (streamUrl != null && streamUrl.startsWith("usb://"));
+        final boolean isTv = "tv".equals(activeStreamKind);
         final String mode = isUsb ? "usb" : "http";
         activeTransportMode = mode;
         synchronized (frameLock) {
@@ -749,7 +750,8 @@ public class MainActivity extends Activity {
                 BitmapFactory.Options opts = new BitmapFactory.Options();
                 opts.inPreferredConfig = Bitmap.Config.RGB_565;
                 opts.inDither = false;
-                opts.inPurgeable = true;
+                // Decode TV JPEGs before locking the LCD drawing surface.
+                opts.inPurgeable = !isTv;
 
                 Paint drawPaint = new Paint();
                 drawPaint.setFilterBitmap(false);
